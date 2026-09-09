@@ -348,9 +348,41 @@ def confidence(final):
     return float(min(99, 50 + abs(final - nearest) * 100))
 
 
-def classify(t, s, c, final, isolated=False):
-    """RCA rules 1-3 from CLAUDE.md. Rules 4-6 (stuck / comm-failure / corruption)
-    are structural checks the ingestion layer raises before scoring.
+def is_flatline(primary, others, eps=1e-9, min_len=4):
+    """RCA rule 4: this sensor has not moved at all while its companions have.
+
+    A stuck sensor is invisible to the temporal channel by construction -- a
+    constant series has zero variance, so |x - rolling_mean| / rolling_std sits
+    at ~0 however wrong the frozen value is. Measured on real ERA5 data, the
+    score-based rules alone caught only 62% of injected stuck faults. It has to
+    be caught structurally, on the raw readings, which is why CLAUDE.md lists
+    rule 4 apart from the three score-based rules.
+
+    primary : last few raw readings of the parameter under test
+    others  : {param: readings} for the station's other sensors over the same
+              window. At least one must be moving -- otherwise a genuinely calm
+              hour, where nothing changes, would read as a fault.
+    """
+    p = np.asarray(primary, dtype=float)
+    p = p[np.isfinite(p)]
+    if p.size < min_len or float(np.ptp(p)) > eps:
+        return False
+    for vals in others.values():
+        v = np.asarray(vals, dtype=float)
+        v = v[np.isfinite(v)]
+        if v.size >= min_len and float(np.ptp(v)) > eps:
+            return True
+    return False
+
+
+def classify(t, s, c, final, isolated=False, flatline=False):
+    """RCA rules 1-4 from CLAUDE.md. Rules 5-6 (comm-failure, corruption) stay in
+    the ingestion layer -- they are answered by "did a reading arrive" and "is it
+    inside the physical range", neither of which needs a score.
+
+    `flatline` comes from is_flatline() on the raw window and short-circuits
+    everything: a frozen sensor produces a near-zero fused score, so it would
+    otherwise be filed as NORMAL.
 
     Two deliberate departures from a literal reading of the spec, both forced by
     arithmetic -- see the notebook's section 10 for the measurements:
@@ -365,6 +397,8 @@ def classify(t, s, c, final, isolated=False):
        UNCERTAIN. With no spatial evidence available, cross-sensor consistency
        becomes the sole discriminator.
     """
+    if flatline:
+        return "POSSIBLE STUCK SENSOR"
     magnitude = max(final, t)
     if magnitude < 0.40:
         return "NORMAL"
@@ -444,19 +478,36 @@ def inject(pv, kind, s, t0, dur=6):
     elif kind == "corruption": pv2["temp"].loc[idx[0], s] = 999.0
     return pv2, idx
 
+def flat_at(pv, s, at, param="temp", w=4):
+    """sg.is_flatline evaluated on the trailing `w` readings ending at each t.
+
+    Calls the shipped function rather than a vectorised lookalike, so the
+    evaluation cannot pass while the backend's copy of the rule disagrees.
+    """
+    pos = pv[param][s].index.get_indexer(at)
+    cols = {q: pv[q][s].values for q in MODELED}
+    out = [sg.is_flatline(cols[param][max(0, i-w+1):i+1],
+                          {q: v[max(0, i-w+1):i+1] for q, v in cols.items() if q != param})
+           for i in pos]
+    return pd.Series(out, index=at)
+
 rows, t0 = [], TE[100]
 for s in STATIONS:
     clean = scores_for(piv, s, TE[24:])
-    fp = float((clean.final >= 0.40).mean())
+    iso = not NEIGHBORS[s]
+    # a false alarm is any clean reading the pipeline would raise -- score OR structure
+    fp = float(((clean.final >= 0.40) | flat_at(piv, s, TE[24:])).mean())
     for kind in ["spike", "drift", "stuck", "corruption"]:
         pv2, idx = inject(piv, kind, s, t0)
         sc = scores_for(pv2, s, idx)
         pk = sc.loc[sc.final.idxmax()]
-        rows.append({"station": s, "isolated": not NEIGHBORS[s], "fault": kind,
-                     "detected": bool(pk.final >= 0.40), "peak": round(float(pk.final), 2),
-                     "severity": sg.severity(float(pk.final)),
-                     "rca": sg.classify(pk.t, pk.s, pk.c, pk.final, not NEIGHBORS[s]),
-                     "clean_fp": round(fp, 3)})
+        flat = bool(flat_at(pv2, s, idx).any())
+        rca = sg.classify(pk.t, pk.s, pk.c, pk.final, iso, flatline=flat)
+        rows.append({"station": s, "isolated": iso, "fault": kind,
+                     "detected": bool(pk.final >= 0.40 or flat),
+                     "peak": round(float(pk.final), 2),
+                     "severity": "High" if flat else sg.severity(float(pk.final)),
+                     "rca": rca, "clean_fp": round(fp, 3)})
 
 ev = pd.DataFrame(rows)
 print(ev.to_string(index=False))
