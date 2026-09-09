@@ -27,6 +27,8 @@ ALERT_THRESHOLD = float(os.getenv("ALERT_THRESHOLD", "0.40"))
 # Readings inspected by the flatline check. Short on purpose: long enough
 # that natural noise always moves, short enough to spot a fresh freeze.
 FLATLINE_WINDOW = int(os.getenv("FLATLINE_WINDOW", "5"))
+# Readings used to tell a building drift from a one-off spike.
+SHAPE_WINDOW = int(os.getenv("SHAPE_WINDOW", "6"))
 
 STATIONS = {
     "DEL": ("Delhi",      28.6139, 77.2090, "NW"),

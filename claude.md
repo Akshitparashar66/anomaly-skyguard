@@ -18,22 +18,53 @@ Sensor-fault demo → trigger any isolated station (unambiguous, no neighbor noi
 8 is the ceiling, not 10 — fewer live-data failure points on demo day.
 
 ## Detection formulas
-- temporal_score = clamp(|current - rolling_mean| / rolling_std, 0, 1)
-- spatial_score: high if only this station deviates while neighbors are normal;
-  low if neighbors deviate coherently too. Isolated stations default to 0.5
+Each of the three channels produces a raw residual, then maps it to 0–1 through
+quantiles measured on clean held-out data (the "knots": |resid| at the 50th,
+95th, 99th and 99.5th percentile → 0.00, 0.40, 0.70, 1.00). So a severity band
+states a false-alarm rate rather than a sigma count: 0.40 Suspicious = 5% of
+clean readings, 0.70 High = 1%. Calibration happens on data the models never
+trained on — residual spread measured on training rows is optimistically small
+and floods the dashboard.
+
+- temporal_score: |current - rolling_mean| / rolling_std over a 24-reading
+  window, then calibrated. NOTE: the raw clamp(z, 0, 1) saturates at 1 sigma and
+  measured a 64% false-alarm rate on real ERA5 — the calibration is what makes
+  this channel usable.
+- spatial_score: this station's deviation from its own (month, hour) climatology
+  minus the MEAN deviation of its cluster neighbours, then calibrated. The
+  neighbour weights sum to exactly 1 by construction; a fitted regression
+  attenuates them below 1 (measured 0.72), which leaks a chunk of every genuine
+  regional event into the sensor-fault verdict. Isolated stations default to 0.5
   (neutral) with reduced weight in fusion.
-- cross_sensor_score: physical consistency across temp/humidity/pressure/wind
-  (e.g. rainfall with no humidity rise, or a temp spike with no pressure/wind
-  change, is suspicious).
+- cross_sensor_score: each sensor is predicted from the station's OTHER sensors
+  plus time-of-year; the residual is the score. Real weather moves every sensor
+  coherently, a failing sensor breaks the relationship.
 - final_score = 0.4×temporal + 0.3×spatial + 0.3×cross_sensor
   (temporal weighted highest — a station's own history is the most reliable
   baseline when spatial coverage is sparse; have this ready for judges)
+- Isolated stations (Bhopal, Kolkata, Chennai) fuse at 0.5×temporal +
+  0.15×spatial + 0.35×cross_sensor. Spatial is pinned at 0.5 and carries no
+  information for them, so its weight drops from 0.30 to 0.15 and that 0.15 goes
+  to the two channels that still say something — mostly to cross-sensor, which is
+  the only fault evidence available without neighbours. Both sets sum to 1.0.
 - Severity: 0.00–0.39 Normal, 0.40–0.69 Suspicious, 0.70–0.84 High, 0.85–1.00 Critical
-- confidence = min(99, 50 + (final_score - nearest_threshold) × 100)
-- Uncertain state: if the three scores disagree with no clear pattern → UNCERTAIN,
-  recommend operator review, never force a verdict
+- Band gating for RCA uses max(final_score, temporal_score), not final_score
+  alone. A genuine regional event has spatial ≈ 0 and cross-sensor ≈ 0 by
+  definition, so its final_score caps at 0.40 and RCA rule 2 would be
+  unreachable. The event's magnitude lives in the temporal channel.
+- confidence = min(99, 50 + |final_score - nearest_threshold| × 100)
+  (absolute distance from the nearest band boundary — a score sitting on a
+  threshold is inherently low-confidence, and the unsigned form would push
+  scores below a boundary under 50)
+- Uncertain state: reached when the scores match NEITHER known pattern. It is
+  deliberately not a spread test — wide spread between the three scores is the
+  signature of both canonical cases (an event is high-temporal/low-spatial, a
+  fault is low-temporal/high-spatial), so a spread test rejects exactly the two
+  cases it should be classifying.
 - data_quality = (valid_readings_received / expected_readings_in_window) × 100
   ("valid" = in physical range AND on schedule; computed live, never hardcoded)
+  STATUS: range validity is implemented; the on-schedule half is not yet, so a
+  late-transmitting station currently still scores 100%.
 
 ## Sensor Health Score (0–100, per station) — USP 7
 Rolling composite: starts at 100, decays with (a) trailing data_quality shortfall,
@@ -49,6 +80,17 @@ resolution. New stations with <1 window of history default to 100.
 4. Flatline (temp constant, others changing) → POSSIBLE STUCK SENSOR
 5. No data within expected interval → COMMUNICATION FAILURE
 6. Value outside physical sensor range → DATA CORRUPTION
+Rules 1–3 are score-based. Rules 4–6 are STRUCTURAL and answered on the raw
+reading before scoring can help — rule 4 especially: a frozen sensor has zero
+variance, so its temporal z-score sits near 0 however wrong the held value is,
+and the score-based rules alone caught only 62% of injected stuck faults.
+Flatline is detected over a SHORT trailing window (5 readings); the full
+24-reading history still contains pre-fault variation and hides a fresh freeze.
+
+A 7th outcome exists in the implementation: SUSPICIOUS - MONITOR, returned in
+the 0.40–0.69 band where a deviation is real but below the action threshold.
+The frontend must handle it alongside the six above.
+
 Every output includes: cause, confidence, evidence list, recommended action.
 
 ## Notifications (email — real feature, core-adjacent)
@@ -82,11 +124,28 @@ Suspicious=2), not raw recency.
   wind_speed, wind_dir, rainfall
 - AnomalyScore: reading_id, temporal_score, spatial_score, cross_sensor_score,
   final_score, severity_band
-- Alert: alert_id, station_id, severity, alert_type, observed_value,
+- Alert: alert_id, station_id, severity, alert_type, parameter, observed_value,
   expected_range, change, anomaly_score, likely_cause, confidence,
   evidence[], recommended_action, timestamp, acknowledged (bool),
   status (open/acknowledged/overridden), training_signal
-Store Reading + AnomalyScore + Alert in TimescaleDB (Postgres).
+  alert_type and likely_cause answer DIFFERENT questions and must not be
+  collapsed into one field:
+    - alert_type = the SHAPE of the anomaly, inferred from the scores and the
+      station's recent trajectory. One of: Spike | Drift | Stuck | Corruption |
+      Comm-failure | Regional-event. This is what the Override reason dropdown
+      keys off.
+    - likely_cause = the RCA VERDICT (SENSOR MALFUNCTION, POTENTIAL GENUINE
+      METEOROLOGICAL EVENT, etc). This is what SkyGuard Explains displays.
+  A Spike whose verdict is SENSOR MALFUNCTION still offers the event-shaped
+  Override reasons, because the operator is being asked "was this real weather?"
+  — a question that only makes sense for a spike or a regional event, never for
+  a stuck sensor.
+Store Reading + AnomalyScore + Alert in plain PostgreSQL. TimescaleDB is NOT
+used: 8 stations is ~12k rows/day, where a BRIN index on timestamp covers the
+dashboard's time-range queries and a hypertable buys nothing for the added
+operational dependency. Run it locally (docker postgres:16) rather than hosted —
+a remote DB on demo-day wifi is a live failure point, which is the same
+reasoning that capped the station count at 8.
 
 ## API (FastAPI)
 POST /simulator/inject (spike|drift|stuck|comm-failure|corruption|missing|regional-event)
@@ -117,17 +176,41 @@ even a stub in this window.
 Frontend: React + TypeScript, Tailwind, React Leaflet, Recharts
 Backend: Python, FastAPI, WebSockets
 ML/Data: Pandas, NumPy, SciPy, scikit-learn (Isolation Forest = secondary signal only)
-Database: PostgreSQL / TimescaleDB
+Database: PostgreSQL (local; no TimescaleDB — see Data model)
 Explicitly excluded unless spare time: Kafka, Kubernetes, microservices split,
 SHAP, learned fusion weights, real IMD feed, edge deployment, Settings page
 
 ## Data source policy
-All 8 stations run on a procedural random-walk simulator, seeded from real
-historical data so baseline behavior looks authentic. Faults are injected as
-functions (inject_spike, inject_drift, inject_stuck, etc.) at the ingestion
-layer — the detector has no foreknowledge. Live IMD feed is optional/future:
-if hooked up, falls back silently to the simulator on failure, never a
-dependency for the demo.
+The source is pluggable and fault injection is a separate pipeline LAYER, not a
+property of the source. That split is what lets the system run on real
+observations and still break a sensor on demand from the dashboard.
+
+    source → FaultInjector → validation → scoring → RCA → alert → WebSocket
+             ^ dashboard-controlled
+
+The injector sits immediately after the source and before anything that reasons
+about the data, so validation, scoring and RCA all see an ordinary reading and
+cannot know an injection happened.
+
+- DEFAULT (`SOURCE=replay`): accelerated playback of real ERA5 hourly history
+  for the 8 stations, ~1 hour of history per 2 seconds. Real correlations, real
+  diurnal cycles, real regional fronts, and fast enough to look live. Fetched
+  free and keyless from the Open-Meteo archive by ml/train_skyguard.ipynb.
+- FALLBACK (`SOURCE=simulator`): procedural random walk seeded from
+  baselines.json. Parameters are DERIVED from temperature, never drawn
+  independently — independent draws produce readings that are individually
+  plausible and jointly impossible, which makes the cross-sensor channel fire on
+  the simulator's own output. Auto-selected if the replay CSV is missing.
+- Sensor faults (spike/drift/stuck/corruption/comm-failure/missing) mutate one
+  station's one parameter.
+- Regional events are NOT synthesized. Adding a constant to temperature makes a
+  physically impossible reading and the cross-sensor channel correctly calls it a
+  sensor fault (measured 1.00). Instead the replay cursor for the whole cluster
+  jumps to a genuine historical window with a large departure from climatology —
+  constrained to whole-DAY offsets so hour-of-day stays aligned, and to the same
+  calendar month so the seasonal baseline matches.
+- Live IMD feed remains optional/future: if hooked up, falls back silently,
+  never a dependency for the demo.
 
 ## Style guardrails
 Deep navy, slate grey, white/off-white, muted teal/blue, amber (warning),

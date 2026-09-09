@@ -36,6 +36,7 @@ class DetectionEngine:
         self.models: dict[str, Any] = {}
         self.ready = False
         self.history: dict[str, deque] = defaultdict(lambda: deque(maxlen=config.ROLLING_WINDOW))
+        self.recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=config.SHAPE_WINDOW))
         self.last_seen: dict[str, datetime] = {}
         self._load_models()
 
@@ -115,6 +116,42 @@ class DetectionEngine:
         import pandas as pd
         return float(model.predict(pd.DataFrame([row], columns=cols))[0])
 
+
+    def _anomaly_shape(self, station: str, sc: dict[str, Any], problems: list[str],
+                       flat: bool, isolated: bool) -> str:
+        """The SHAPE of the anomaly, which is a different question from its cause.
+
+        CLAUDE.md keeps `alert_type` and `likely_cause` as separate fields, and
+        the operator Override vocabulary keys off the shape, not the verdict.
+        The detector has no foreknowledge of any injection, so this is inferred
+        from the scores and the station's recent trajectory.
+        """
+        if any(p.endswith(":out-of-range") for p in problems):
+            return "Corruption"
+        if all(p.startswith("all:") for p in problems) and problems:
+            return "Comm-failure"
+        if flat:
+            return "Stuck"
+        # A coherent cluster-wide move with the station's own history departing:
+        # neighbours went with it, so the shape is weather, not a sensor.
+        if not isolated and sc["spatial_score"] < 0.35 and sc["temporal_score"] >= 0.55:
+            return "Regional-event"
+        # Drift is a TREND, not a level. Testing "most of the window is already
+        # elevated" misses it, because a ramp spends its early readings below any
+        # alerting bar -- which is exactly what makes drift the hard case. So
+        # compare the tail of the window against its head: a rising trajectory
+        # over a persistently non-quiet window is a drift; a spike is one reading
+        # standing alone with normal readings on both sides of it.
+        hist = list(self.recent[station])
+        if len(hist) >= config.SHAPE_WINDOW:
+            third = max(1, len(hist) // 3)
+            early = sum(hist[:third]) / third
+            late = sum(hist[-third:]) / third
+            active = sum(1 for v in hist if v >= 0.20)
+            if active >= len(hist) * 0.6 and late - early >= 0.10:
+                return "Drift"
+        return "Spike"
+
     # -- the main entry point ------------------------------------------------
     def score_tick(self, readings: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Score a whole tick at once. Spatial comparison needs every station's
@@ -152,7 +189,8 @@ class DetectionEngine:
                     "cross_sensor_score": 0.0, "final_score": 0.0,
                     "severity": "Normal", "confidence": 50.0,
                     "likely_cause": "SCORING DISABLED - artifacts not loaded",
-                    "parameter": "temp", "evidence": [], "flatline": False}
+                    "parameter": "temp", "evidence": [], "flatline": False,
+                    "alert_type": "Spike"}
 
         sg = self.sg
         tfeat = self._time_feats(ts)
@@ -219,9 +257,13 @@ class DetectionEngine:
             # "Normal", which is exactly the wrong thing to show an operator.
             final = max(final, 0.75)
 
-        return {**base, **best, "final_score": round(final, 3),
+        best["final_score"] = round(final, 3)
+        shape = self._anomaly_shape(s, best, problems, flat_param is not None, isolated)
+        self.recent[s].append(final)
+        return {**base, **best,
                 "severity": sg.severity(final), "confidence": round(sg.confidence(final), 1),
-                "likely_cause": cause, "flatline": flat_param is not None,
+                "likely_cause": cause, "alert_type": shape,
+                "flatline": flat_param is not None,
                 "evidence": self._evidence(s, best, cause, flat_param, problems)}
 
     def _evidence(self, station: str, sc: dict, cause: str,

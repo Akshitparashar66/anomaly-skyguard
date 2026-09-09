@@ -77,12 +77,21 @@ class AlertService:
                   if (obs is not None and expected is not None) else None)
 
         if existing is not None:
-            # escalate in place; never silently downgrade a live alert
+            # Escalate in place; never silently downgrade a live alert.
             if sc["final_score"] > existing.anomaly_score:
                 existing.anomaly_score = sc["final_score"]
                 existing.severity = sc["severity"]
                 existing.confidence = sc["confidence"]
                 existing.likely_cause = sc["likely_cause"]
+                # The SHAPE has to be revised too. An alert usually opens on the
+                # first reading over threshold, before the fault has shown what
+                # it is -- a drift looks like a spike until it keeps climbing,
+                # and a freeze is not visible until enough identical readings
+                # accumulate. Freezing alert_type at creation time pins the
+                # Override dropdown to whatever the noise looked like.
+                existing.alert_type = sc.get("alert_type", existing.alert_type)
+                existing.recommended_action = RECOMMENDED.get(
+                    sc["likely_cause"], existing.recommended_action)
                 existing.evidence = sc["evidence"]
                 existing.observed_value = obs
                 existing.change = change
@@ -92,7 +101,7 @@ class AlertService:
 
         alert = Alert(
             station_id=sc["station_id"], timestamp=sc["timestamp"],
-            severity=sc["severity"], alert_type=sc["likely_cause"],
+            severity=sc["severity"], alert_type=sc.get("alert_type", "Spike"),
             parameter=sc["parameter"], observed_value=obs,
             expected_range=exp_range, change=change,
             anomaly_score=sc["final_score"], likely_cause=sc["likely_cause"],

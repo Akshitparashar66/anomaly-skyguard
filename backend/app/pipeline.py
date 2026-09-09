@@ -110,7 +110,8 @@ class Pipeline:
             "isolated": not config.NEIGHBORS[station_id], "parameter": "temp",
             "temporal_score": 0.0, "spatial_score": 0.5, "cross_sensor_score": 0.0,
             "final_score": 0.90, "severity": "High", "confidence": 85.0,
-            "likely_cause": "COMMUNICATION FAILURE", "flatline": False,
+            "likely_cause": "COMMUNICATION FAILURE", "alert_type": "Comm-failure",
+            "flatline": False,
             "expected": None,
             "evidence": [f"no reading received from {config.STATIONS[station_id][0]} "
                          f"within the expected interval",

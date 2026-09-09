@@ -144,6 +144,7 @@ def list_alerts(severity: str | None = None, station: str | None = None,
         d["station_name"] = config.STATIONS[a.station_id][0]
         d["priority"] = round(priority(a), 1)
         d["is_sensor_fault"] = a.likely_cause not in NON_FAULT_CAUSES
+        d["alert_type"] = a.alert_type
         out.append(d)
     return out
 
@@ -155,7 +156,7 @@ def export_alerts(severity: str | None = None, station: str | None = None,
     rows = _alert_rows(db, severity, station, status, since, 10000)
     buf = io.StringIO()
     cols = ["alert_id", "timestamp", "station_id", "station_name", "severity",
-            "parameter", "observed_value", "expected_range", "change",
+            "alert_type", "parameter", "observed_value", "expected_range", "change",
             "anomaly_score", "confidence", "likely_cause", "recommended_action",
             "status", "training_signal", "evidence"]
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
@@ -187,15 +188,23 @@ def acknowledge(alert_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
 # Reason vocabulary is type-aware: a spike and a stuck sensor call for different
 # operator judgements, and offering the wrong list produces a useless signal.
 OVERRIDE_REASONS = {
-    "spike": ["Not an anomaly - genuine event", "Correctly flagged"],
-    "event": ["Not an anomaly - genuine event", "Correctly flagged"],
-    "fault": ["Confirmed sensor fault", "Known issue - already ticketed",
+    "event": ["Not an anomaly – genuine event", "Correctly flagged"],
+    "fault": ["Confirmed sensor fault", "Known issue – already ticketed",
               "Incorrect severity"],
 }
+# Keyed on the anomaly SHAPE (Alert.alert_type), not the RCA verdict. A spike
+# might be a real gust; a stuck sensor never is, so offering "genuine event"
+# there would collect a meaningless training signal.
+EVENT_SHAPED = {"Spike", "Regional-event"}
 
 
-def _reason_set(cause: str) -> str:
-    return "event" if cause in NON_FAULT_CAUSES else "fault"
+def _reason_set(alert: Alert) -> str:
+    return "event" if (alert.alert_type or "") in EVENT_SHAPED else "fault"
+
+
+def _normalise(reason: str) -> str:
+    """Accept a plain hyphen for the en-dash in CLAUDE.md's reason strings."""
+    return reason.replace("–", "-").strip()
 
 
 @app.get("/alerts/{alert_id}/override-options")
@@ -203,8 +212,9 @@ def override_options(alert_id: int, db: Session = Depends(get_db)) -> dict[str, 
     a = db.get(Alert, alert_id)
     if a is None:
         raise HTTPException(404, "alert not found")
-    kind = _reason_set(a.likely_cause)
-    return {"alert_id": alert_id, "kind": kind, "reasons": OVERRIDE_REASONS[kind]}
+    kind = _reason_set(a)
+    return {"alert_id": alert_id, "kind": kind, "alert_type": a.alert_type,
+            "reasons": OVERRIDE_REASONS[kind]}
 
 
 @app.post("/alerts/{alert_id}/override")
@@ -213,15 +223,16 @@ def override(alert_id: int, body: OverrideRequest,
     a = db.get(Alert, alert_id)
     if a is None:
         raise HTTPException(404, "alert not found")
-    allowed = OVERRIDE_REASONS[_reason_set(a.likely_cause)]
-    if body.reason not in allowed:
+    allowed = OVERRIDE_REASONS[_reason_set(a)]
+    match = next((r for r in allowed if _normalise(r) == _normalise(body.reason)), None)
+    if match is None:
         raise HTTPException(400, {"error": "reason not valid for this alert type",
-                                  "allowed": allowed})
+                                  "alert_type": a.alert_type, "allowed": allowed})
     # The record is never deleted -- status becomes "overridden" and the reason
     # is kept as a training signal.
     a.status = "overridden"
-    a.training_signal = body.reason
-    if body.reason == "Confirmed sensor fault":
+    a.training_signal = match
+    if match == "Confirmed sensor fault":
         pipeline.alerts.penalise_confirmed_fault(db, a.station_id)
     db.commit()
     return a.to_dict()
