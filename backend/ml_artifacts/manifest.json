@@ -1,0 +1,96 @@
+{
+  "weights_clustered": {
+    "t": 0.4,
+    "s": 0.3,
+    "c": 0.3
+  },
+  "weights_isolated": {
+    "t": 0.5,
+    "s": 0.15,
+    "c": 0.35
+  },
+  "thresholds": [
+    0.4,
+    0.7,
+    0.85
+  ],
+  "knot_quantiles": [
+    50.0,
+    95.0,
+    99.0,
+    99.5
+  ],
+  "knot_scores": [
+    0.0,
+    0.4,
+    0.7,
+    1.0
+  ],
+  "params": [
+    "temp",
+    "humidity",
+    "pressure",
+    "wind_speed",
+    "wind_dir",
+    "rainfall"
+  ],
+  "modeled": [
+    "temp",
+    "humidity",
+    "pressure",
+    "wind_speed"
+  ],
+  "physical_ranges": {
+    "temp": [
+      -10,
+      55
+    ],
+    "humidity": [
+      0,
+      100
+    ],
+    "pressure": [
+      870,
+      1085
+    ],
+    "wind_speed": [
+      0,
+      120
+    ],
+    "wind_dir": [
+      0,
+      360
+    ],
+    "rainfall": [
+      0,
+      200
+    ]
+  },
+  "neighbors": {
+    "DEL": [
+      "JAI",
+      "CHD"
+    ],
+    "JAI": [
+      "DEL",
+      "CHD"
+    ],
+    "CHD": [
+      "DEL",
+      "JAI"
+    ],
+    "BOM": [
+      "PNQ"
+    ],
+    "PNQ": [
+      "BOM"
+    ],
+    "BHO": [],
+    "CCU": [],
+    "MAA": []
+  },
+  "fit_end": "2024-07-04",
+  "calib_end": "2024-12-01",
+  "sklearn": "1.6.1",
+  "source": "open-meteo ERA5 archive"
+}

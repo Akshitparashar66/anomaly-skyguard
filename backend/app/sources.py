@@ -1,0 +1,217 @@
+"""Pluggable reading sources. Each yields one *tick* -- all 8 stations at a
+single timestamp -- because the spatial channel needs neighbour values aligned
+on the same instant.
+
+ReplaySource is the one to demo on: real ERA5 observations played back fast
+enough to look live. The correlations, diurnal cycles and genuine regional
+fronts are all real, so "is the sensor failing or the atmosphere changing" is a
+question being asked of real weather rather than of a random walk.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterator
+import json
+import math
+import random
+
+from . import config
+
+
+class ReplaySource:
+    """Accelerated playback of the real ERA5 history in skyguard_raw.csv."""
+
+    def __init__(self, csv_path: Path | None = None, start: str = "") -> None:
+        import pandas as pd
+
+        csv_path = Path(csv_path or config.REPLAY_CSV)
+        if not csv_path.exists():
+            raise FileNotFoundError(
+                f"{csv_path} not found. Download skyguard_raw.csv from the Colab run "
+                f"(sections 1-2 of ml/train_skyguard.ipynb) into backend/app/data/."
+            )
+        df = pd.read_csv(csv_path, parse_dates=["timestamp"])
+        df = df[df.station_id.isin(config.STATIONS)]
+        self._wide = {p: df.pivot(index="timestamp", columns="station_id", values=p)
+                      for p in config.PARAMS}
+        self.index = self._wide["temp"].index
+        start_ts = (pd.Timestamp(start) if start
+                    else self.index.max() - pd.Timedelta(days=30))
+        self.cursor = int(self.index.searchsorted(start_ts))
+        # per-station cursor offset, so one cluster can be jumped independently
+        self.offset: dict[str, int] = {s: 0 for s in config.STATIONS}
+        self._regional_left = 0
+        self._regional_cluster: str | None = None
+
+    # -- regional event: real weather, not arithmetic ------------------------
+    def trigger_regional(self, cluster: str, ticks: int = 12) -> dict[str, Any]:
+        """Jump a whole cluster's cursor to a genuine historical extreme window.
+
+        Synthesizing a front by adding a constant to temperature produces a
+        physically impossible reading and the detector rightly calls it a sensor
+        fault. Real observations from a real heat surge stay internally
+        consistent across every sensor and every station in the cluster, which
+        is what makes the spatial channel cancel and the verdict come out as
+        POTENTIAL GENUINE METEOROLOGICAL EVENT.
+        """
+        import pandas as pd
+
+        members = config.CLUSTERS.get(cluster) or []
+        if not members:
+            raise ValueError(f"unknown cluster {cluster!r}")
+
+        temp = self._wide["temp"][members].mean(axis=1)
+        # Deviation from the cluster's own (month, hour) climatology -- NOT raw
+        # temperature. The detector scores anomalies, so picking the hottest raw
+        # window just selects midday in a warm month; picking the largest
+        # departure from normal selects weather that is actually unusual.
+        clim = temp.groupby([temp.index.month, temp.index.hour]).transform("mean")
+        dev = temp - clim
+        # forward-looking mean: value at i is the mean of the `ticks` hours FROM i
+        fwd = dev.rolling(ticks).mean().shift(-(ticks - 1))
+
+        # Search whole-day offsets only, so hour-of-day stays aligned and the
+        # climatology cell the detector consults still matches the clock.
+        # Same calendar month too: the detector looks up climatology by the
+        # *tick's* (month, hour), so a February window spliced into a December
+        # replay would be scored against the wrong seasonal baseline.
+        n = len(self.index)
+        month = self.index[min(self.cursor, n - 1)].month
+        cands = [i for i in range(self.cursor % 24, n - ticks, 24)
+                 if i != self.cursor and self.index[i].month == month]
+        if not cands:
+            raise ValueError(
+                "no aligned same-month window available to stage a regional event")
+        best = max(cands, key=lambda i: (fwd.iloc[i] if fwd.iloc[i] == fwd.iloc[i] else -1e9))
+
+        offset = best - self.cursor
+        for sid in members:
+            self.offset[sid] = offset
+        self._regional_left = ticks
+        self._regional_cluster = cluster
+        return {"cluster": cluster, "stations": members, "ticks": ticks,
+                "source_window": str(self.index[best]), "offset_hours": offset,
+                "anomaly_c": round(float(fwd.iloc[best]), 1)}
+
+    def clear_regional(self) -> None:
+        self._regional_left = 0
+        self._regional_cluster = None
+        self.offset = {s: 0 for s in config.STATIONS}
+
+    # -- iteration -----------------------------------------------------------
+    def tick(self) -> list[dict[str, Any]]:
+        if self.cursor >= len(self.index) - 1:
+            self.cursor = 0                       # loop the tape; demos run long
+        ts = self.index[self.cursor]
+        out = []
+        for s in config.STATIONS:
+            i = max(0, min(len(self.index) - 1, self.cursor + self.offset[s]))
+            r: dict[str, Any] = {"station_id": s, "timestamp": ts.to_pydatetime()}
+            for p in config.PARAMS:
+                v = self._wide[p][s].iloc[i]
+                r[p] = None if v != v else float(v)   # NaN -> None
+            out.append(r)
+
+        self.cursor += 1
+        if self._regional_left:
+            self._regional_left -= 1
+            if self._regional_left == 0:
+                self.clear_regional()
+        return out
+
+
+class SimulatorSource:
+    """Procedural random walk seeded from baselines.json. Fallback for when the
+    real CSV is unavailable -- keeps the demo alive without a data dependency."""
+
+    def __init__(self, baselines_path: Path | None = None, start: datetime | None = None) -> None:
+        path = Path(baselines_path or (config.ARTIFACTS / "baselines.json"))
+        self.baselines = json.loads(path.read_text()) if path.exists() else {}
+        self.now = start or datetime.now()
+        self.state: dict[tuple[str, str], float] = {}
+        self.offset: dict[str, int] = {s: 0 for s in config.STATIONS}
+        self.cluster_anom: dict[str, float] = {c: 0.0 for c in ("NW", "WC")}
+        for sid, (_n, _la, _lg, cl) in config.STATIONS.items():
+            if cl is None:
+                self.cluster_anom[sid] = 0.0    # isolated stations get their own
+
+    def _cell(self, station: str, param: str) -> tuple[float, float]:
+        key = f"{self.now.month}_{self.now.hour}"
+        cell = self.baselines.get(station, {}).get(key)
+        if cell and param in cell:
+            mean, std = cell[param]
+            return float(mean), max(float(std), 0.1)
+        fallback = {"temp": (27.0, 3.0), "humidity": (60.0, 10.0),
+                    "pressure": (1008.0, 3.0), "wind_speed": (8.0, 3.0),
+                    "wind_dir": (180.0, 90.0), "rainfall": (0.0, 1.0)}
+        return fallback.get(param, (0.0, 1.0))
+
+    def trigger_regional(self, cluster: str, ticks: int = 12) -> dict[str, Any]:
+        raise NotImplementedError(
+            "Regional events need real correlated weather. Run SOURCE=replay for "
+            "the genuine-event demo."
+        )
+
+    def clear_regional(self) -> None:
+        pass
+
+    def tick(self) -> list[dict[str, Any]]:
+        """Parameters are DERIVED from temperature, not drawn independently.
+
+        Drawing each sensor from its own distribution produces readings that are
+        individually plausible and jointly impossible -- humidity wandering while
+        temperature holds still. The cross-sensor channel exists precisely to
+        catch that, so an independent-draw simulator makes the detector scream at
+        its own output. Slopes below are the ordinary inverse relationships:
+        warmer air holds relative humidity down, pressure falls, wind picks up.
+        """
+        # cluster-shared weather anomaly, so neighbours move together and the
+        # spatial channel sees the coherence it was calibrated on
+        for key in list(self.cluster_anom):
+            prev = self.cluster_anom[key]
+            self.cluster_anom[key] = 0.97 * prev + random.gauss(0, 0.5)
+
+        out = []
+        for s in config.STATIONS:
+            cluster = config.STATIONS[s][3]
+            anom = self.cluster_anom.get(cluster or s, 0.0)
+
+            t_mean, t_std = self._cell(s, "temp")
+            prev = self.state.get((s, "temp"), t_mean)
+            temp = prev + 0.2 * (t_mean + anom - prev) + random.gauss(0, t_std * 0.15)
+            t_lo, t_hi = config.PHYS["temp"]
+            temp = max(t_lo, min(t_hi, temp))
+            self.state[(s, "temp")] = temp
+            dt = temp - t_mean
+
+            r: dict[str, Any] = {"station_id": s, "timestamp": self.now,
+                                 "temp": round(temp, 2)}
+            for p, slope in (("humidity", -1.4), ("pressure", -0.25), ("wind_speed", 0.12)):
+                mean, std = self._cell(s, p)
+                val = mean + slope * dt + random.gauss(0, std * 0.12)
+                lo, hi = config.PHYS[p]
+                val = max(lo, min(hi, val))
+                self.state[(s, p)] = val
+                r[p] = round(val, 2)
+
+            wd = self.state.get((s, "wind_dir"), random.uniform(0, 360))
+            wd = (wd + random.gauss(0, 8)) % 360
+            self.state[(s, "wind_dir")] = wd
+            r["wind_dir"] = round(wd, 1)
+            r["rainfall"] = round(max(0.0, random.gauss(0, 0.4)), 2) if r["humidity"] > 88 else 0.0
+            out.append(r)
+
+        self.now += timedelta(hours=1)
+        return out
+
+
+def build_source(kind: str | None = None):
+    kind = (kind or config.SOURCE).lower()
+    if kind == "replay":
+        try:
+            return ReplaySource(start=config.REPLAY_START)
+        except FileNotFoundError as e:
+            print(f"[sources] {e}\n[sources] falling back to simulator")
+            return SimulatorSource()
+    return SimulatorSource()

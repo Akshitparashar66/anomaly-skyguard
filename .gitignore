@@ -5,6 +5,7 @@ venv/
 node_modules/
 .env
 .env.*
+!.env.example
 dist/
 build/
 *.log
@@ -14,3 +15,8 @@ build/
 skyguard_raw.csv
 artifacts/
 skyguard_artifacts.zip
+
+# backend
+backend/app/data/*.csv
+backend/*.db
+backend/ml_artifacts/models.joblib
