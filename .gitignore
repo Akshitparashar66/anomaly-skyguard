@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+.env
+.env.*
+dist/
+build/
+*.log
+.DS_Store
+
+# ML training scratch (regenerate via ml/train_skyguard.ipynb)
+skyguard_raw.csv
+artifacts/
+skyguard_artifacts.zip
