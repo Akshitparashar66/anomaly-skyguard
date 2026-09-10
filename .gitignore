@@ -20,3 +20,10 @@ skyguard_artifacts.zip
 backend/app/data/*.csv
 backend/*.db
 backend/ml_artifacts/models.joblib
+
+# Playwright MCP scratch output
+.playwright-mcp/
+*.png
+
+# TS incremental build info
+*.tsbuildinfo

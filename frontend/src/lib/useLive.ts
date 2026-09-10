@@ -51,6 +51,10 @@ export function useLive() {
       wsRef.current = ws
 
       ws.onopen = () => {
+        // StrictMode mounts effects twice in dev. Closing a socket that is still
+        // CONNECTING logs a warning on every page load, so defer the close to
+        // here where the socket is actually open.
+        if (closed) { ws.close(); return }
         setConnected(true)
         // The server blocks on receive_text(); without traffic it cannot
         // detect a dead client promptly.
@@ -75,7 +79,8 @@ export function useLive() {
       closed = true
       clearTimeout(retry)
       clearInterval(keepalive)
-      wsRef.current?.close()
+      const ws = wsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN) ws.close()
     }
   }, [])
 
