@@ -1,0 +1,100 @@
+import type { Severity } from './theme'
+
+export type Params = 'temp' | 'humidity' | 'pressure' | 'wind_speed' | 'wind_dir' | 'rainfall'
+
+export type AlertType =
+  | 'Spike' | 'Drift' | 'Stuck' | 'Corruption' | 'Comm-failure' | 'Regional-event'
+
+/** One station inside a WebSocket tick. */
+export interface StationLive {
+  station_id: string
+  name: string
+  lat: number
+  lng: number
+  severity: Severity
+  final_score: number
+  confidence: number
+  likely_cause: string
+  parameter: Params
+  temporal_score: number
+  spatial_score: number
+  cross_sensor_score: number
+  evidence: string[]
+  reading: Partial<Record<Params, number | null>>
+}
+
+/** GET /stations -- adds persisted fields the socket does not carry. */
+export interface StationRow {
+  station_id: string
+  name: string
+  lat: number
+  lng: number
+  cluster_id: string | null
+  health_score: number
+  data_quality: number
+  neighbors: string[]
+  severity: Severity
+  final_score: number
+  likely_cause: string
+  latest: Partial<Record<Params, number | null>>
+}
+
+export interface AlertRow {
+  alert_id: number
+  station_id: string
+  station_name: string | null
+  timestamp: string
+  severity: Severity
+  alert_type: AlertType
+  parameter: Params
+  observed_value: number | null
+  expected_range: string | null
+  change: string | null
+  anomaly_score: number
+  likely_cause: string
+  confidence: number
+  evidence: string[]
+  recommended_action: string | null
+  acknowledged: boolean
+  status: 'open' | 'acknowledged' | 'overridden'
+  training_signal: string | null
+  priority?: number
+  is_sensor_fault?: boolean
+}
+
+export interface ReadingRow {
+  reading_id: number
+  timestamp: string
+  temp: number | null
+  humidity: number | null
+  pressure: number | null
+  wind_speed: number | null
+  wind_dir: number | null
+  rainfall: number | null
+  final_score: number | null
+  severity: Severity | null
+}
+
+export interface Fault {
+  fault_id: string
+  kind: string
+  station_id: string
+  param: string
+  magnitude: number
+  ticks: number
+  duration_ticks: number | null
+  created_at: string
+}
+
+export type WsMessage =
+  | { type: 'snapshot'; stations: StationLive[]; faults: Fault[] }
+  | { type: 'tick'; tick: number; timestamp: string | null
+      stations: StationLive[]; alerts: AlertRow[]; faults: Fault[] }
+
+export interface LiveState {
+  tick: number
+  timestamp: string | null
+  stations: StationLive[]
+  alerts: AlertRow[]
+  faults: Fault[]
+}

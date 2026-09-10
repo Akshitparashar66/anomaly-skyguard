@@ -1,0 +1,83 @@
+import { useEffect, useReducer, useRef, useState } from 'react'
+import type { AlertRow, LiveState, WsMessage } from './types'
+
+const MAX_ALERTS = 200
+
+export const initialLiveState: LiveState = {
+  tick: 0, timestamp: null, stations: [], alerts: [], faults: [],
+}
+
+function mergeAlerts(existing: AlertRow[], incoming: AlertRow[]): AlertRow[] {
+  if (incoming.length === 0) return existing
+  // The backend escalates an open alert in place rather than opening a new row,
+  // so an incoming id we already hold is an update, not a duplicate.
+  const byId = new Map(existing.map((a) => [a.alert_id, a]))
+  for (const a of incoming) byId.set(a.alert_id, a)
+  return [...byId.values()]
+    .sort((a, b) => b.alert_id - a.alert_id)
+    .slice(0, MAX_ALERTS)
+}
+
+export function liveReducer(state: LiveState, msg: WsMessage): LiveState {
+  switch (msg.type) {
+    case 'snapshot':
+      return { ...state, stations: msg.stations, faults: msg.faults }
+    case 'tick':
+      return {
+        tick: msg.tick,
+        timestamp: msg.timestamp,
+        stations: msg.stations,
+        alerts: mergeAlerts(state.alerts, msg.alerts),
+        faults: msg.faults,
+      }
+    default:
+      return state
+  }
+}
+
+export function useLive() {
+  const [state, dispatch] = useReducer(liveReducer, initialLiveState)
+  const [connected, setConnected] = useState(false)
+  const wsRef = useRef<WebSocket | null>(null)
+
+  useEffect(() => {
+    let closed = false
+    let retry: ReturnType<typeof setTimeout>
+    let keepalive: ReturnType<typeof setInterval>
+
+    const connect = () => {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+      const ws = new WebSocket(`${proto}://${location.host}/live`)
+      wsRef.current = ws
+
+      ws.onopen = () => {
+        setConnected(true)
+        // The server blocks on receive_text(); without traffic it cannot
+        // detect a dead client promptly.
+        keepalive = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send('ping')
+        }, 25_000)
+      }
+      ws.onmessage = (e) => {
+        try { dispatch(JSON.parse(e.data) as WsMessage) } catch { /* ignore junk */ }
+      }
+      ws.onclose = () => {
+        setConnected(false)
+        clearInterval(keepalive)
+        // Backend restarts constantly under --reload; reconnect quietly.
+        if (!closed) retry = setTimeout(connect, 2000)
+      }
+      ws.onerror = () => ws.close()
+    }
+
+    connect()
+    return () => {
+      closed = true
+      clearTimeout(retry)
+      clearInterval(keepalive)
+      wsRef.current?.close()
+    }
+  }, [])
+
+  return { ...state, connected }
+}
