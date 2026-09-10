@@ -140,12 +140,41 @@ Suspicious=2), not raw recency.
   Override reasons, because the operator is being asked "was this real weather?"
   — a question that only makes sense for a spike or a regional event, never for
   a stuck sensor.
-Store Reading + AnomalyScore + Alert in plain PostgreSQL. TimescaleDB is NOT
-used: 8 stations is ~12k rows/day, where a BRIN index on timestamp covers the
-dashboard's time-range queries and a hypertable buys nothing for the added
-operational dependency. Run it locally (docker postgres:16) rather than hosted —
-a remote DB on demo-day wifi is a live failure point, which is the same
-reasoning that capped the station count at 8.
+Store Reading + AnomalyScore + Alert in Supabase (hosted PostgreSQL 17,
+ap-south-1 Mumbai). TimescaleDB is NOT used: 8 stations is ~12k rows/day, where
+a BRIN index on timestamp covers the dashboard's time-range queries and a
+hypertable buys nothing for the added operational dependency.
+
+Connection: the Supabase SESSION pooler on port 5432, not the direct connection
+(IPv6-only, fails on most Indian ISPs) and not the transaction pooler (breaks
+psycopg3's prepared statements). Driver prefix is `postgresql+psycopg://`.
+
+A hosted database is the largest live failure point left in the stack, so it is
+not allowed to be a hard dependency: `DATABASE_URL_FALLBACK` (default
+`sqlite:///./skyguard-local.db`) takes over automatically if the primary does
+not answer within `DB_CONNECT_TIMEOUT`. Same principle as the email send being
+wrapped so it can never block the pipeline. Note the free tier PAUSES a project
+after ~1 week idle — open the dashboard before any demo.
+
+Row Level Security is mandatory here, and not as a formality. Supabase publishes
+every `public` table through PostgREST, reachable with the project's anon key,
+and that key ships inside browser bundles. Without RLS anyone holding it can read
+the whole alert history and UPDATE or DELETE rows in it. `backend/migrations/
+001_rls.sql` enables RLS on all four tables (default-deny), revokes the blanket
+grants, and then:
+  - anon        : nothing, not even SELECT
+  - authenticated: SELECT on all four tables; UPDATE on alerts restricted by
+                   COLUMN grant to (acknowledged, status, training_signal)
+  - nobody      : DELETE or INSERT on readings/scores/alerts
+Column-level GRANT is used for the operator triage rule because an RLS policy
+gates which ROWS are writable, not which COLUMNS — a row-only rule would still
+let an operator rewrite anomaly_score or likely_cause and launder the evidence.
+The absence of a DELETE policy is what enforces CLAUDE.md's "Override never
+deletes the record".
+FastAPI connects as `postgres`, which OWNS the tables and is therefore exempt
+from their policies (FORCE ROW LEVEL SECURITY is deliberately not set), so the
+ingestion pipeline is unaffected. Verified: anon denied, authenticated read-only
+plus triage, pipeline writes normally.
 
 ## API (FastAPI)
 POST /simulator/inject (spike|drift|stuck|comm-failure|corruption|missing|regional-event)
@@ -176,7 +205,7 @@ even a stub in this window.
 Frontend: React + TypeScript, Tailwind, React Leaflet, Recharts
 Backend: Python, FastAPI, WebSockets
 ML/Data: Pandas, NumPy, SciPy, scikit-learn (Isolation Forest = secondary signal only)
-Database: PostgreSQL (local; no TimescaleDB — see Data model)
+Database: Supabase / PostgreSQL 17 + RLS (no TimescaleDB — see Data model)
 Explicitly excluded unless spare time: Kafka, Kubernetes, microservices split,
 SHAP, learned fusion weights, real IMD feed, edge deployment, Settings page
 

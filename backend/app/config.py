@@ -10,7 +10,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 ARTIFACTS = Path(os.getenv("ARTIFACTS_DIR", BASE_DIR / "ml_artifacts"))
 DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR / "app" / "data"))
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://postgres:skyguard@localhost:5432/skyguard")
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./skyguard.db")
+# Demo-day insurance. A hosted database is the single largest live failure point
+# left in the stack -- the same reasoning that capped the station count at 8 and
+# wrapped the email send so it can never block the pipeline. If the primary URL
+# is unreachable at startup, fall back rather than refusing to boot.
+DATABASE_URL_FALLBACK = os.getenv("DATABASE_URL_FALLBACK", "sqlite:///./skyguard-local.db")
+DB_CONNECT_TIMEOUT = int(os.getenv("DB_CONNECT_TIMEOUT", "15"))
 
 # --- data source ------------------------------------------------------------
 # "replay"    : accelerated playback of real ERA5 history (recommended for demo)

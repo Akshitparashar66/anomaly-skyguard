@@ -16,12 +16,36 @@ from sqlalchemy.orm import sessionmaker
 from . import config
 from .models import Base, Station
 
-_url = config.DATABASE_URL
-_kw: dict = {"pool_pre_ping": True}
-if _url.startswith("sqlite"):
-    _kw["connect_args"] = {"check_same_thread": False}
+def _make_engine(url: str):
+    kw: dict = {"pool_pre_ping": True}
+    if url.startswith("sqlite"):
+        kw["connect_args"] = {"check_same_thread": False}
+    else:
+        # Without a timeout a dead network hangs startup indefinitely instead of
+        # failing over -- which on demo day looks like a crash, not a fallback.
+        kw["connect_args"] = {"connect_timeout": config.DB_CONNECT_TIMEOUT}
+        kw["pool_recycle"] = 300
+    return create_engine(url, **kw)
 
-engine = create_engine(_url, **_kw)
+
+def _resolve():
+    """Return (engine, url) for the first database that actually answers."""
+    primary = config.DATABASE_URL
+    try:
+        eng = _make_engine(primary)
+        with eng.connect() as c:
+            c.execute(text("select 1"))
+        return eng, primary
+    except Exception as e:                       # noqa: BLE001
+        fallback = config.DATABASE_URL_FALLBACK
+        if not fallback or fallback == primary:
+            raise
+        print(f"[db] primary database unreachable ({type(e).__name__}); "
+              f"falling back to {fallback.split('://')[0]}")
+        return _make_engine(fallback), fallback
+
+
+engine, _url = _resolve()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
