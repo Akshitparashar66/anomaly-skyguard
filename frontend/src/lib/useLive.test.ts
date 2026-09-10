@@ -59,6 +59,19 @@ describe('liveReducer', () => {
     expect(s.alerts[0].severity).toBe('Critical')
   })
 
+  it('merges an out-of-band alerts message, which arrives after its tick', () => {
+    // The backend broadcasts the tick immediately and persists afterwards, so
+    // alerts raised by that write land on a separate message.
+    let s = liveReducer(initialLiveState, {
+      type: 'tick', tick: 5, timestamp: null,
+      stations: [station('DEL')], alerts: [], faults: [],
+    })
+    s = liveReducer(s, { type: 'alerts', alerts: [alert(9)], faults: [] })
+    expect(s.alerts.map((x) => x.alert_id)).toEqual([9])
+    expect(s.tick).toBe(5)
+    expect(s.stations).toHaveLength(1)
+  })
+
   it('caps the alert buffer so a long demo cannot grow it without bound', () => {
     let s = initialLiveState
     for (let i = 1; i <= 260; i++) {

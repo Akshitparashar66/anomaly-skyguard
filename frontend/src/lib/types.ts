@@ -87,9 +87,16 @@ export interface Fault {
 }
 
 export type WsMessage =
+  /** Not from the socket: a one-off REST backfill of alerts already open when
+   *  this client connected. Shares the reducer so merging stays in one place. */
+  | { type: 'seed'; alerts: AlertRow[] }
   | { type: 'snapshot'; stations: StationLive[]; faults: Fault[] }
   | { type: 'tick'; tick: number; timestamp: string | null
       stations: StationLive[]; alerts: AlertRow[]; faults: Fault[] }
+  /** Alerts arrive on their own message because the backend persists off the
+   *  critical path -- the tick that produced them is broadcast first so the
+   *  dashboard never waits on a database write. */
+  | { type: 'alerts'; alerts: AlertRow[]; faults: Fault[] }
 
 export interface LiveState {
   tick: number

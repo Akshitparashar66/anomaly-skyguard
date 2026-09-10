@@ -1,4 +1,5 @@
 import { useEffect, useReducer, useRef, useState } from 'react'
+import { api } from './api'
 import type { AlertRow, LiveState, WsMessage } from './types'
 
 const MAX_ALERTS = 200
@@ -20,6 +21,11 @@ function mergeAlerts(existing: AlertRow[], incoming: AlertRow[]): AlertRow[] {
 
 export function liveReducer(state: LiveState, msg: WsMessage): LiveState {
   switch (msg.type) {
+    case 'seed':
+      return { ...state, alerts: mergeAlerts(state.alerts, msg.alerts) }
+    case 'alerts':
+      return { ...state, alerts: mergeAlerts(state.alerts, msg.alerts),
+               faults: msg.faults }
     case 'snapshot':
       return { ...state, stations: msg.stations, faults: msg.faults }
     case 'tick':
@@ -66,8 +72,12 @@ export function useLive() {
         try { dispatch(JSON.parse(e.data) as WsMessage) } catch { /* ignore junk */ }
       }
       ws.onclose = () => {
-        setConnected(false)
         clearInterval(keepalive)
+        // StrictMode leaves a superseded socket behind. Its close event must not
+        // mark the connection down -- the socket that replaced it is live, and
+        // the banner would read "Reconnecting" while data is visibly flowing.
+        if (wsRef.current !== ws) return
+        setConnected(false)
         // Backend restarts constantly under --reload; reconnect quietly.
         if (!closed) retry = setTimeout(connect, 2000)
       }
@@ -75,6 +85,12 @@ export function useLive() {
     }
 
     connect()
+    // The WebSocket only pushes alerts raised since this client connected, so a
+    // dashboard opened mid-demo would show an empty feed while faults are open.
+    api.alerts({ status: 'open' })
+      .then((alerts) => { if (!closed) dispatch({ type: 'seed', alerts }) })
+      .catch(() => { /* the socket will fill in from the next tick */ })
+
     return () => {
       closed = true
       clearTimeout(retry)

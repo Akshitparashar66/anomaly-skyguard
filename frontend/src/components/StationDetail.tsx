@@ -10,17 +10,23 @@ export default function StationDetail({ station }: { station: StationLive | null
   const [readings, setReadings] = useState<ReadingRow[]>([])
   const [param, setParam] = useState<Params>('temp')
   const stationId = station?.station_id
-  const score = station?.final_score
 
   useEffect(() => {
     if (!stationId) return
     let live = true
-    api.readings(stationId, 200)
+
+    const pull = () => api.readings(stationId, 200)
       .then((r) => { if (live) setReadings(r) })
-      .catch(() => { if (live) setReadings([]) })
-    return () => { live = false }
-    // Re-fetch as the score moves, so the chart tracks the live feed.
-  }, [stationId, score])
+      .catch(() => { /* keep the last good chart rather than blanking it */ })
+
+    pull()
+    // Poll on a fixed interval rather than depending on the station's score.
+    // Scores change every tick (~2s) and a round trip to a hosted database
+    // takes longer than that, so a score dependency tore down each request
+    // before it resolved and the chart stayed permanently empty.
+    const id = setInterval(pull, 5000)
+    return () => { live = false; clearInterval(id) }
+  }, [stationId])
 
   if (!station) {
     return (
