@@ -60,7 +60,10 @@ class OverrideRequest(BaseModel):
 def health() -> dict[str, Any]:
     return {"status": "ok", "scoring_enabled": pipeline.engine.ready,
             "source": type(pipeline.source).__name__, "ticks": pipeline.tick_count,
-            "active_faults": len(pipeline.injector.active())}
+            "active_faults": len(pipeline.injector.active()),
+            # Worth watching on demo day: sockets accumulate on every page
+            # reload, and a stuck one used to stall the whole pipeline.
+            "live_clients": len(manager.active)}
 
 
 # --- stations ---------------------------------------------------------------

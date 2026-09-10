@@ -27,24 +27,34 @@ class AlertService:
 
     # -- persistence ---------------------------------------------------------
     def persist_tick(self, db: Session, scored: list[dict[str, Any]]) -> list[Alert]:
-        """Store readings + scores, then raise or update alerts. Returns whatever
-        changed, so the WebSocket only pushes real news."""
-        fresh: list[Alert] = []
-        for sc in scored:
-            r = sc["reading"]
-            row = Reading(station_id=sc["station_id"], timestamp=sc["timestamp"],
-                          injected=bool(r.get("_injected")),
-                          **{p: r.get(p) for p in config.PARAMS})
-            db.add(row)
-            db.flush()
+        """Store readings + scores, then raise or update alerts.
 
-            db.add(AnomalyScore(
+        Round trips are the cost here, not rows. Against a hosted database the
+        latency is ~650ms per round trip, and the naive shape -- add, flush, get
+        Station, repeat per station -- made ~17 of them per tick, which is
+        ~11 seconds of waiting on a 2 second tick budget. Everything below is
+        arranged to make three: one INSERT batch for readings, one for scores,
+        one commit.
+        """
+        fresh: list[Alert] = []
+
+        rows = [Reading(station_id=sc["station_id"], timestamp=sc["timestamp"],
+                        injected=bool(sc["reading"].get("_injected")),
+                        **{p: sc["reading"].get(p) for p in config.PARAMS})
+                for sc in scored]
+        db.add_all(rows)
+        db.flush()                      # one round trip populates every id
+
+        db.add_all([
+            AnomalyScore(
                 reading_id=row.reading_id, station_id=sc["station_id"],
                 timestamp=sc["timestamp"], parameter=sc["parameter"],
                 temporal_score=sc["temporal_score"], spatial_score=sc["spatial_score"],
                 cross_sensor_score=sc["cross_sensor_score"],
-                final_score=sc["final_score"], severity_band=sc["severity"]))
+                final_score=sc["final_score"], severity_band=sc["severity"])
+            for row, sc in zip(rows, scored)])
 
+        for sc in scored:
             self._record_quality(sc)
             alert = self._upsert_alert(db, sc)
             if alert is not None:
@@ -127,8 +137,13 @@ class AlertService:
         return round(100.0 * sum(buf) / len(buf), 1)
 
     def _update_health(self, db: Session, scored: list[dict[str, Any]]) -> None:
+        # One SELECT for all eight rather than db.get() per station -- that alone
+        # was eight round trips a tick.
+        ids = [sc["station_id"] for sc in scored]
+        stations = {s.station_id: s for s in
+                    db.scalars(select(Station).where(Station.station_id.in_(ids))).all()}
         for sc in scored:
-            st = db.get(Station, sc["station_id"])
+            st = stations.get(sc["station_id"])
             if st is None:
                 continue
             quality_gap = 100.0 - self.data_quality(sc["station_id"])

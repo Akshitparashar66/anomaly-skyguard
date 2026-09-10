@@ -21,6 +21,9 @@ from .faults import FaultInjector
 from .sources import build_source
 from .ws import manager
 
+# Ticks allowed to queue for writing before the oldest are discarded.
+MAX_PENDING_TICKS = 40
+
 
 class Pipeline:
     def __init__(self) -> None:
@@ -32,6 +35,8 @@ class Pipeline:
         self.tick_count = 0
         self.last_tick: list[dict[str, Any]] = []
         self._task: asyncio.Task | None = None
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._writer: asyncio.Task | None = None
 
     # -- lifecycle -----------------------------------------------------------
     async def start(self) -> None:
@@ -39,15 +44,17 @@ class Pipeline:
             return
         self.running = True
         self._task = asyncio.create_task(self._run())
+        self._writer = asyncio.create_task(self._persist_worker())
 
     async def stop(self) -> None:
         self.running = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for t in (self._task, self._writer):
+            if t:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
 
     async def _run(self) -> None:
         while self.running:
@@ -78,17 +85,51 @@ class Pipeline:
         for sid in dropped:
             scored.append(self._comm_failure(sid))
 
-        # 4. persist + raise alerts
-        loop = asyncio.get_running_loop()
-        fresh = await loop.run_in_executor(None, self._persist, scored)
-
+        # 4. push to the dashboard BEFORE persisting.
+        #
+        # A hosted database sits ~650ms away and a tick makes several round
+        # trips, so waiting for the write before broadcasting put the database's
+        # latency directly into the dashboard's frame rate -- measured at one
+        # tick per 20 seconds against Supabase. The live view is derived
+        # entirely from data already in memory, so it does not need the write to
+        # have landed. Persistence is durability, not display.
         self.tick_count += 1
         self.last_tick = scored
         payload = {"type": "tick", "tick": self.tick_count,
                    "timestamp": _ts(scored), "stations": [_slim(s) for s in scored],
-                   "alerts": fresh, "faults": self.injector.active()}
+                   "alerts": [], "faults": self.injector.active()}
         await manager.broadcast(payload)
+
+        # 5. persist off the critical path. Alerts raised by the write are
+        #    broadcast separately when they land; the client merges by id.
+        self._queue.put_nowait(scored)
         return payload
+
+    async def _persist_worker(self) -> None:
+        """Drains the write queue. One tick's writes at a time, so a slow
+        database falls behind rather than corrupting ordering."""
+        loop = asyncio.get_running_loop()
+        while True:
+            scored = await self._queue.get()
+            try:
+                # Under a sustained backlog, drop the oldest rather than grow
+                # without bound -- a demo would rather lose history than stall.
+                if self._queue.qsize() > MAX_PENDING_TICKS:
+                    dropped = 0
+                    while self._queue.qsize() > MAX_PENDING_TICKS // 2:
+                        self._queue.get_nowait()
+                        self._queue.task_done()
+                        dropped += 1
+                    print(f"[pipeline] write queue backlogged; dropped {dropped} ticks")
+                fresh = await loop.run_in_executor(None, self._persist, scored)
+                if fresh:
+                    await manager.broadcast(
+                        {"type": "alerts", "alerts": fresh,
+                         "faults": self.injector.active()})
+            except Exception:                # noqa: BLE001
+                traceback.print_exc()
+            finally:
+                self._queue.task_done()
 
     def _persist(self, scored: list[dict[str, Any]]) -> list[dict[str, Any]]:
         with SessionLocal() as db:
