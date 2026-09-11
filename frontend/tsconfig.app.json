@@ -20,5 +20,9 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  // Tests are not part of the shipped bundle, and `vite build` runs `tsc -b`
+  // over everything it includes. Type-checking them here made the production
+  // build fail on jest-dom matchers; they are covered by tsconfig.test.json.
+  "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/setupTests.ts"]
 }
