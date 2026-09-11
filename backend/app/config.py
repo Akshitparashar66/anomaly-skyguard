@@ -28,7 +28,14 @@ REPLAY_START = os.getenv("REPLAY_START", "")             # ISO date, blank = las
 
 # --- detection --------------------------------------------------------------
 ROLLING_WINDOW = int(os.getenv("ROLLING_WINDOW", "24"))  # readings kept per station
-MIN_HISTORY = int(os.getenv("MIN_HISTORY", "6"))         # before temporal scoring engages
+# A partial rolling window is worse than no window. Six readings span a quarter
+# of a day, so the window misses the diurnal cycle entirely and its standard
+# deviation collapses -- every reading then scores as a huge z and the whole map
+# goes red for the first minute after any restart. Eighteen covers enough of the
+# daily swing for the spread to be meaningful. (On the climatology-adjusted
+# basis the diurnal cycle is already removed and this matters much less, but the
+# floor is cheap and protects the legacy basis too.)
+MIN_HISTORY = int(os.getenv("MIN_HISTORY", "18"))
 ALERT_THRESHOLD = float(os.getenv("ALERT_THRESHOLD", "0.40"))
 # Readings inspected by the flatline check. Short on purpose: long enough
 # that natural noise always moves, short enough to spot a fresh freeze.

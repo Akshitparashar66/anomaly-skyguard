@@ -80,6 +80,7 @@ def list_stations(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "data_quality": pipeline.alerts.data_quality(st.station_id),
             "neighbors": config.NEIGHBORS[st.station_id],
             "severity": cur.get("severity", "Normal"),
+            "warming_up": bool(cur.get("warming_up")),
             "final_score": cur.get("final_score", 0.0),
             "likely_cause": cur.get("likely_cause", "NORMAL"),
             "latest": cur.get("reading", {}),

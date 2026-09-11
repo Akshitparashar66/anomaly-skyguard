@@ -13,6 +13,9 @@ export interface StationLive {
   lng: number
   severity: Severity
   final_score: number
+  /** True until the station's rolling window has filled. Scores before that are
+   *  computed against a window too short to contain a diurnal cycle. */
+  warming_up?: boolean
   confidence: number
   likely_cause: string
   parameter: Params
@@ -56,7 +59,9 @@ export interface AlertRow {
   evidence: string[]
   recommended_action: string | null
   acknowledged: boolean
-  status: 'open' | 'acknowledged' | 'overridden'
+  /** 'resolved' is set by the backend when the condition clears on its own;
+   *  'overridden' is a human decision. Both are closed. */
+  status: 'open' | 'acknowledged' | 'overridden' | 'resolved'
   training_signal: string | null
   priority?: number
   is_sensor_fault?: boolean

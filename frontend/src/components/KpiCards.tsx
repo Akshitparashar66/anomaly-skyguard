@@ -1,9 +1,9 @@
 import type { AlertRow, StationLive } from '../lib/types'
 
-/** Steady state on clean data is ~91% Normal. Before the 24-reading rolling
- *  window fills, everything reads Suspicious -- say so instead of showing a
- *  wall of amber the operator cannot act on. */
-const WARMUP_TICKS = 30
+/** Steady state on clean data is ~91% Normal. Until the rolling window fills,
+ *  scores are computed against a window too short to hold a diurnal cycle, so
+ *  say so rather than showing a wall of amber nobody can act on. The backend
+ *  flags this per station and suppresses alerts while it lasts. */
 
 function Card({ label, value, hint }:
   { label: string; value: string; hint?: string }) {
@@ -19,7 +19,7 @@ function Card({ label, value, hint }:
 export default function KpiCards({ stations, alerts, tick, connected }: {
   stations: StationLive[]; alerts: AlertRow[]; tick: number; connected: boolean
 }) {
-  const warming = tick > 0 && tick < WARMUP_TICKS
+  const warming = stations.some((s) => s.warming_up)
   const open = alerts.filter((a) => a.status === 'open')
   const critical = open.filter((a) => a.severity === 'Critical' || a.severity === 'High')
   const events = open.filter(

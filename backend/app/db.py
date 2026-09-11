@@ -51,12 +51,41 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 def init_db() -> None:
     Base.metadata.create_all(engine)
-    if not _url.startswith("sqlite"):
+    _ensure_brin_index()
+    seed_stations()
+
+
+def _ensure_brin_index() -> None:
+    """Create the readings timestamp index, but never let it block startup.
+
+    This used to run CREATE INDEX unconditionally on every boot. Even with
+    IF NOT EXISTS that statement takes a lock on `readings`, so if any other
+    process holds one -- a previous uvicorn worker that has not exited cleanly,
+    which is routine under --reload -- it waits until the server's statement
+    timeout and then kills startup outright. The app refused to boot because an
+    optional index could not be created.
+
+    So: look first, and treat a failure as a missing optimisation rather than a
+    fatal error.
+    """
+    if _url.startswith("sqlite"):
+        return
+    try:
+        with engine.connect() as conn:
+            exists = conn.execute(text(
+                "SELECT 1 FROM pg_indexes WHERE indexname = 'readings_ts_brin'"
+            )).first()
+            if exists:
+                return
         with engine.begin() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '3s'"))
             conn.execute(text(
                 "CREATE INDEX IF NOT EXISTS readings_ts_brin "
                 "ON readings USING BRIN (timestamp)"))
-    seed_stations()
+        print("[db] created readings_ts_brin")
+    except Exception as e:                       # noqa: BLE001
+        print(f"[db] could not create readings_ts_brin ({type(e).__name__}); "
+              f"continuing without it -- queries still work, just slower")
 
 
 def seed_stations() -> None:

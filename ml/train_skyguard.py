@@ -252,7 +252,19 @@ for s, nb in NEIGHBORS.items():
 
 # %%
 def roll_z(s, p):
-    c = piv[p][s]
+    """Rolling z-score of the CLIMATOLOGY-ADJUSTED series.
+
+    Scoring against the raw 24-hour window makes the day/night swing the
+    yardstick: in NW India that window's std is ~3.8 C and almost all of it is
+    diurnal, so a genuine 10 C departure from seasonal normal scores only
+    z = 2.6 and a real regional event never reaches its own severity band.
+    Subtracting each reading's (month, hour) climatology first leaves ~2.7 C of
+    actual short-term variability, and the same event scores z = 3.8.
+
+    The engine must use the same basis or these knots mean nothing, which is why
+    `temporal_basis` is written into models.joblib alongside them.
+    """
+    c = piv[p][s] - clim[p][s] if p in clim else piv[p][s]
     rm = c.rolling(24, min_periods=6).mean().shift(1)
     rs = c.rolling(24, min_periods=6).std().shift(1).replace(0, np.nan)
     return (c - rm) / rs
@@ -270,7 +282,8 @@ Z = pd.concat([pd.DataFrame({f"{p}_z": roll_z(s, p) for p in MODELED}
 iforest = IsolationForest(n_estimators=200, contamination=0.01, random_state=0).fit(Z)
 
 joblib.dump({"cross": cross, "cross_cols": cross_cols, "spatial": spatial,
-             "temporal": temporal, "iforest": iforest, "if_cols": list(Z.columns),
+             "temporal": temporal, "temporal_basis": "climatology_adjusted",
+             "iforest": iforest, "if_cols": list(Z.columns),
              "clim": {p: clim[p].groupby([ts.month, ts.hour]).first() for p in MODELED},
              "knot_scores": KNOT_S}, ART/"models.joblib")
 print("IsolationForest fitted on", Z.shape)

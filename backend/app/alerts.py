@@ -20,10 +20,16 @@ NOTIFY_SEVERITIES = {"High", "Critical"}
 NON_FAULT_CAUSES = {"POTENTIAL GENUINE METEOROLOGICAL EVENT", "NORMAL",
                     "SUSPICIOUS - MONITOR"}
 
+# Consecutive readings a parameter must sit below the alert threshold before its
+# open alert closes itself. Hysteresis: closing on the first clean reading makes
+# alerts flap on and off around the boundary, which is worse than leaving them.
+CLEAR_READINGS = 5
+
 
 class AlertService:
     def __init__(self) -> None:
         self._quality: dict[str, list[bool]] = {}
+        self._clean: dict[tuple[str, str], int] = {}
 
     # -- persistence ---------------------------------------------------------
     def persist_tick(self, db: Session, scored: list[dict[str, Any]]) -> list[Alert]:
@@ -60,11 +66,16 @@ class AlertService:
             if alert is not None:
                 fresh.append(alert)
 
+        fresh.extend(self._resolve_cleared(db, scored))
         self._update_health(db, scored)
         db.commit()
         return fresh
 
     def _upsert_alert(self, db: Session, sc: dict[str, Any]) -> Alert | None:
+        # Nothing raised off a half-filled rolling window is trustworthy, and an
+        # alert opened during warm-up outlives the warm-up.
+        if sc.get("warming_up"):
+            return None
         if sc["final_score"] < config.ALERT_THRESHOLD and not sc.get("flatline"):
             return None
         if sc["likely_cause"] in ("NORMAL",):
@@ -121,6 +132,51 @@ class AlertService:
         db.add(alert)
         db.flush()
         return alert
+
+    def _resolve_cleared(self, db: Session, scored: list[dict[str, Any]]) -> list[Alert]:
+        """Close alerts whose condition has gone away.
+
+        Without this an alert is immortal: it opens when a score crosses 0.40
+        and only ever escalates, so on a live feed with a few percent false-alarm
+        rate every station accumulates permanently-open alerts and the dashboard
+        reads as though the whole network is faulty. Measured before this: 31
+        open alerts across all 8 stations while all 8 were scoring Normal.
+
+        CLAUDE.md's health section already assumes this state exists -- "recovers
+        gradually after acknowledgment/resolution".
+        """
+        clear_keys: list[tuple[str, str]] = []
+        for sc in scored:
+            for param, score in (sc.get("per_param") or {}).items():
+                key = (sc["station_id"], param)
+                if score < config.ALERT_THRESHOLD and not sc.get("flatline"):
+                    n = self._clean.get(key, 0) + 1
+                    # Fire on the transition only. Appending while the counter
+                    # merely SITS above the threshold ran a full alert-table
+                    # query every tick -- against a database ~650ms away, that
+                    # backed the write queue up until the whole app stopped
+                    # answering. The counter is pinned so it cannot re-trigger.
+                    if n == CLEAR_READINGS:
+                        clear_keys.append(key)
+                    self._clean[key] = min(n, CLEAR_READINGS)
+                else:
+                    self._clean[key] = 0
+
+        if not clear_keys:
+            return []
+
+        rows = db.scalars(
+            select(Alert).where(
+                Alert.status.in_(("open", "acknowledged")),
+                Alert.station_id.in_({k[0] for k in clear_keys}),
+                Alert.parameter.in_({k[1] for k in clear_keys}))).all()
+        wanted = set(clear_keys)
+        closed: list[Alert] = []
+        for a in rows:
+            if (a.station_id, a.parameter) in wanted:
+                a.status = "resolved"
+                closed.append(a)
+        return closed
 
     # -- data quality + health (USP 7) --------------------------------------
     def _record_quality(self, sc: dict[str, Any]) -> None:

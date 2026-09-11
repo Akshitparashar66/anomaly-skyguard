@@ -152,6 +152,7 @@ class Pipeline:
             "temporal_score": 0.0, "spatial_score": 0.5, "cross_sensor_score": 0.0,
             "final_score": 0.90, "severity": "High", "confidence": 85.0,
             "likely_cause": "COMMUNICATION FAILURE", "alert_type": "Comm-failure",
+            "warming_up": False,
             "flatline": False,
             "expected": None,
             "evidence": [f"no reading received from {config.STATIONS[station_id][0]} "
@@ -196,6 +197,7 @@ def _slim(s: dict[str, Any]) -> dict[str, Any]:
         "lat": config.STATIONS[s["station_id"]][1],
         "lng": config.STATIONS[s["station_id"]][2],
         "severity": s["severity"], "final_score": s["final_score"],
+        "warming_up": bool(s.get("warming_up")),
         "confidence": s["confidence"], "likely_cause": s["likely_cause"],
         "parameter": s["parameter"],
         "temporal_score": s["temporal_score"], "spatial_score": s["spatial_score"],

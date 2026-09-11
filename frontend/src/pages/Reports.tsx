@@ -6,7 +6,7 @@ import { causeLabel } from '../lib/theme'
 import type { AlertRow } from '../lib/types'
 
 const SEVERITIES = ['', 'Critical', 'High', 'Suspicious']
-const STATUSES = ['', 'open', 'acknowledged', 'overridden']
+const STATUSES = ['', 'open', 'acknowledged', 'resolved', 'overridden']
 const STATIONS = ['', 'DEL', 'JAI', 'CHD', 'BOM', 'PNQ', 'BHO', 'CCU', 'MAA']
 
 function Select({ label, value, options, onChange }: {
@@ -121,7 +121,7 @@ export default function Reports() {
                     <div className="text-[10px] text-slate-400">{a.training_signal}</div>}
                 </td>
                 <td className="px-3 py-2">
-                  {a.status === 'overridden' ? (
+                  {a.status === 'overridden' || a.status === 'resolved' ? (
                     <span className="text-[11px] text-slate-400">closed</span>
                   ) : (
                     <div className="flex flex-col gap-1">

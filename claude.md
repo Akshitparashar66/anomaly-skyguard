@@ -127,7 +127,16 @@ Suspicious=2), not raw recency.
 - Alert: alert_id, station_id, severity, alert_type, parameter, observed_value,
   expected_range, change, anomaly_score, likely_cause, confidence,
   evidence[], recommended_action, timestamp, acknowledged (bool),
-  status (open/acknowledged/overridden), training_signal
+  status (open/acknowledged/resolved/overridden), training_signal
+  'resolved' is set by the system, not a person: an alert closes itself once its
+  parameter has sat below the alert threshold for 5 consecutive readings
+  (hysteresis, so it cannot flap around the boundary). Without it an alert is
+  immortal -- it opens at 0.40 and only ever escalates -- so on a live feed with
+  a few percent false-alarm rate every station accumulates permanently open
+  alerts and the dashboard reads as though the whole network is faulty. Measured
+  before the fix: 31 open alerts across all 8 stations while all 8 scored Normal.
+  Alert resolution is keyed on station+parameter, which is why the scoring engine
+  reports every parameter's score and not just the worst one.
   alert_type and likely_cause answer DIFFERENT questions and must not be
   collapsed into one field:
     - alert_type = the SHAPE of the anomaly, inferred from the scores and the

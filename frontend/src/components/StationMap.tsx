@@ -57,14 +57,18 @@ export default function StationMap({ stations, health, selected, onSelect }: {
               color: isSel ? '#0e7490' : '#ffffff',
               weight: isSel ? 3 : 1.5,
               fillColor: HEX[s.severity] ?? HEX.Normal,
-              fillOpacity: 0.9,
+              // A station still filling its window has no trustworthy score
+              // yet; show it muted rather than asserting a severity.
+              fillOpacity: s.warming_up ? 0.25 : 0.9,
             }}
             eventHandlers={{ click: () => onSelect(s.station_id) }}
           >
             <Tooltip direction="top" offset={[0, -6]}>
               <div className="text-xs">
                 <div className="font-semibold">{s.name}</div>
-                <div>{s.severity} &middot; score {s.final_score.toFixed(2)}</div>
+                <div>
+                  {s.warming_up ? 'warming up' : `${s.severity} · score ${s.final_score.toFixed(2)}`}
+                </div>
                 <div className="text-slate-500">
                   health {(health[s.station_id] ?? 100).toFixed(0)}
                 </div>

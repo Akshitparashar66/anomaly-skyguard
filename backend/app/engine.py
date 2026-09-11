@@ -35,6 +35,7 @@ class DetectionEngine:
         self.sg = _load_scoring()
         self.models: dict[str, Any] = {}
         self.ready = False
+        self.temporal_basis = "raw"
         self.history: dict[str, deque] = defaultdict(lambda: deque(maxlen=config.ROLLING_WINDOW))
         self.recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=config.SHAPE_WINDOW))
         self.last_seen: dict[str, datetime] = {}
@@ -49,6 +50,15 @@ class DetectionEngine:
         import joblib
         self.models = joblib.load(path)
         self.ready = True
+        # Old artifact bundles calibrated the temporal knots on the raw rolling
+        # window. Running the de-seasonalised path against those knots would
+        # inflate every score, so the basis travels with the artifacts and the
+        # engine matches whatever it was given.
+        self.temporal_basis = self.models.get("temporal_basis", "raw")
+        if self.temporal_basis != "climatology_adjusted":
+            print("[engine] temporal knots use the legacy raw-window basis; "
+                  "re-run ml/train_skyguard.ipynb for the "
+                  "climatology-adjusted calibration")
         print(f"[engine] loaded {len(self.models.get('cross', {}))} cross-sensor models, "
               f"{len(self.models.get('spatial', {}))} spatial, "
               f"{len(self.models.get('temporal', {}))} temporal")
@@ -80,14 +90,39 @@ class DetectionEngine:
         """Mean/std of the readings BEFORE the current one, matching the notebook's
         .shift(1) -- scoring a reading against a window that already contains it
         drags the mean toward the anomaly and blunts the signal."""
-        vals = [r[param] for r in list(self.history[station])[:-1]
-                if r.get(param) is not None]
+        hist = list(self.history[station])[:-1]
+        deseason = self.temporal_basis == "climatology_adjusted"
+        vals: list[float] = []
+        for w in hist:
+            v = w.get(param)
+            if v is None:
+                continue
+            if deseason:
+                # A raw 24h window in NW India has std ~3.8C that is almost
+                # entirely the day/night swing, so a genuine 10C departure
+                # from seasonal normal scores only z=2.6 and a real regional
+                # event never reaches its own severity band. Removing each
+                # reading's (month, hour) climatology leaves ~2.7C of actual
+                # short-term variability and the same event scores z=3.8.
+                c = self._clim(station, param, w["timestamp"])
+                if c is None:
+                    continue
+                v = v - c
+            vals.append(v)
         if len(vals) < config.MIN_HISTORY:
             return None, None
         n = len(vals)
         mean = sum(vals) / n
         var = sum((v - mean) ** 2 for v in vals) / max(n - 1, 1)
         return mean, math.sqrt(var)
+
+    def _temporal_value(self, station: str, param: str, value: float,
+                        ts: datetime) -> float | None:
+        """The current reading expressed on the same basis as its window."""
+        if self.temporal_basis != "climatology_adjusted":
+            return value
+        c = self._clim(station, param, ts)
+        return None if c is None else value - c
 
     def _clim(self, station: str, param: str, ts: datetime) -> float | None:
         tbl = self.models.get("clim", {}).get(param)
@@ -181,8 +216,10 @@ class DetectionEngine:
         isolated = not config.NEIGHBORS[s]
         problems = self.validate(r)
 
+        warming = len(self.history[s]) <= config.MIN_HISTORY
         base = {"station_id": s, "timestamp": ts, "reading": r,
-                "problems": problems, "isolated": isolated}
+                "problems": problems, "isolated": isolated,
+                "warming_up": warming}
 
         if not self.ready:
             return {**base, "temporal_score": 0.0, "spatial_score": 0.5,
@@ -190,7 +227,7 @@ class DetectionEngine:
                     "severity": "Normal", "confidence": 50.0,
                     "likely_cause": "SCORING DISABLED - artifacts not loaded",
                     "parameter": "temp", "evidence": [], "flatline": False,
-                    "alert_type": "Spike"}
+                    "alert_type": "Spike", "per_param": {}}
 
         sg = self.sg
         tfeat = self._time_feats(ts)
@@ -209,12 +246,14 @@ class DetectionEngine:
                 break
 
         best = None
+        per_param: dict[str, float] = {}
         for p in config.MODELED:
             if r.get(p) is None:
                 continue
             mean, std = self._rolling(s, p)
-            t = sg.temporal_score(r[p], mean, std, self.models["temporal"][(s, p)]) \
-                if mean is not None else 0.0
+            tv = self._temporal_value(s, p, r[p], ts)
+            t = (sg.temporal_score(tv, mean, std, self.models["temporal"][(s, p)])
+                 if mean is not None and tv is not None else 0.0)
 
             if isolated or p not in devs.get(s, {}):
                 sp = 0.5
@@ -236,6 +275,12 @@ class DetectionEngine:
             cand = {"parameter": p, "temporal_score": round(t, 3),
                     "spatial_score": round(sp, 3), "cross_sensor_score": round(c, 3),
                     "final_score": round(final, 3), "expected": pred}
+            # Every parameter's score is kept, not just the worst. An alert is
+            # keyed on station+parameter, so reporting only the worst parameter
+            # leaves an alert raised on humidity with no way to ever see another
+            # humidity reading once temp becomes the worst -- it stays open for
+            # the life of the process no matter how healthy that sensor gets.
+            per_param[p] = round(final, 3)
             if best is None or final > best["final_score"]:
                 best = cand
 
@@ -244,12 +289,21 @@ class DetectionEngine:
                     "cross_sensor_score": 0.0, "final_score": 0.0, "expected": None}
 
         final = best["final_score"]
+        # Severity and the RCA verdict must be read off the SAME number. The
+        # verdict is band-gated on max(final, temporal) -- a genuine regional
+        # event has spatial and cross-sensor near zero by definition, so `final`
+        # alone caps at 0.40 and rule 2 is unreachable. Scoring severity off
+        # `final` while gating the verdict off the magnitude produced rows
+        # labelled "Normal" next to a verdict of "SUSPICIOUS - MONITOR", which
+        # reads as a broken dashboard.
+        magnitude = max(final, best["temporal_score"])
         cause = sg.classify(best["temporal_score"], best["spatial_score"],
                             best["cross_sensor_score"], final, isolated,
                             flatline=flat_param is not None)
         if "out-of-range" in " ".join(problems):
             cause = "DATA CORRUPTION"
             final = max(final, 0.95)
+            magnitude = max(magnitude, final)
         if flat_param:
             best["parameter"] = flat_param
             # A frozen sensor scores near zero by construction -- there is no
@@ -260,8 +314,9 @@ class DetectionEngine:
         best["final_score"] = round(final, 3)
         shape = self._anomaly_shape(s, best, problems, flat_param is not None, isolated)
         self.recent[s].append(final)
-        return {**base, **best,
-                "severity": sg.severity(final), "confidence": round(sg.confidence(final), 1),
+        return {**base, **best, "per_param": per_param,
+                "severity": sg.severity(magnitude),
+                "confidence": round(sg.confidence(magnitude), 1),
                 "likely_cause": cause, "alert_type": shape,
                 "flatline": flat_param is not None,
                 "evidence": self._evidence(s, best, cause, flat_param, problems)}
