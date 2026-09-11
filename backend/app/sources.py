@@ -83,7 +83,17 @@ class ReplaySource:
         if not cands:
             raise ValueError(
                 "no aligned same-month window available to stage a regional event")
-        best = max(cands, key=lambda i: (fwd.iloc[i] if fwd.iloc[i] == fwd.iloc[i] else -1e9))
+        def departure(i: int) -> float:
+            v = fwd.iloc[i]
+            # Magnitude, not signed value. A cold snap is every bit as much a
+            # genuine regional event as a heat surge, and ranking by the signed
+            # maximum silently discards it -- measured on this dataset, the NW
+            # cluster's best warm window departs +8.0C while its best cold one
+            # departs -12.7C, so picking "warmest" threw away the strongest
+            # evidence available.
+            return abs(v) if v == v else -1.0
+
+        best = max(cands, key=departure)
 
         offset = best - self.cursor
         for sid in members:
