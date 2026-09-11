@@ -146,4 +146,3 @@ def is_uncertain(t, s, c, isolated=False):
     classifying. Uncertainty is the fallback after both patterns fail to match.
     """
     return classify(t, s, c, fuse(t, s, c, isolated), isolated).startswith("UNCERTAIN")
-
