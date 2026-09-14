@@ -48,6 +48,36 @@ and floods the dashboard.
   to the two channels that still say something — mostly to cross-sensor, which is
   the only fault evidence available without neighbours. Both sets sum to 1.0.
 - Severity: 0.00–0.39 Normal, 0.40–0.69 Suspicious, 0.70–0.84 High, 0.85–1.00 Critical
+- STATION-LEVEL CALIBRATION (backend/app/calibration.py). The per-channel knots
+  above describe ONE parameter's ONE channel. The engine scores a station by
+  taking the WORST of its four modelled parameters, and comparing a maximum of
+  four roughly independent tests against a single-test cutoff is the textbook
+  multiple-comparisons error. Measured on untouched ERA5:
+      per-parameter temporal ≥ 0.40 :  5.7%      station-level (max of 4) : 16.9%
+      per-parameter spatial  ≥ 0.40 : 10.5%      station-level            : 47.7%
+  End to end that flagged 24.5% of clean readings as Suspicious or worse and
+  raised 63 alerts on data with nothing wrong with it. So the statistic the
+  system actually decides on is calibrated in its own right, on a trailing
+  window of clean held-out data, and the published number is that calibrated
+  magnitude. After the fix: 4.8% over the same window.
+  Two consequences worth knowing:
+    * The internal statistic carries "headroom" — its channel scores extend
+      linearly past the 99.5th percentile instead of clamping at 1.00. A maximum
+      of clamped values is itself clamped: the 99th and 99.5th percentile of the
+      station statistic both came out at exactly 1.00, which collapsed the
+      calibration curve and made Critical unreachable. Only the published number
+      clamps.
+    * Calibration goes stale. Thresholds measured on Jul–Nov and deployed into
+      December flagged ~11% against a 5% contract, and shortening the window did
+      not help (10.8% at 45 days vs 11.3% at 150) — this is seasonal drift, not a
+      stale window. The bands are therefore re-derived from live clean traffic as
+      it accumulates (ADAPT_* in config.py). The adaptation window is deliberately
+      long: calibrating on observed traffic means genuine anomalies are in the
+      sample, and a threshold that chases them would mask the events it exists to
+      report. At ~30 days pooled over 8 stations a 12-hour regional event is
+      ~0.2% of the sample and cannot move a 95th percentile.
+  GET /health reports whether the bands are bootstrapped, what window they came
+  from, and whether they have adapted — i.e. whether to trust the badges.
 - Band gating for RCA uses max(final_score, temporal_score), not final_score
   alone. A genuine regional event has spatial ≈ 0 and cross-sensor ≈ 0 by
   definition, so its final_score caps at 0.40 and RCA rule 2 would be
@@ -63,8 +93,12 @@ and floods the dashboard.
   cases it should be classifying.
 - data_quality = (valid_readings_received / expected_readings_in_window) × 100
   ("valid" = in physical range AND on schedule; computed live, never hardcoded)
-  STATUS: range validity is implemented; the on-schedule half is not yet, so a
-  late-transmitting station currently still scores 100%.
+  Both halves are implemented. The schedule half matters more than it sounds:
+  counting only the readings that arrived scored an intermittent station a
+  perfect 100%, which is backwards — a station reporting once every three hours
+  on an hourly schedule has delivered one reading where three were due, and it
+  looked healthier than a reliable station with a little noise. Missed slots are
+  charged against the station (EXPECTED_INTERVAL_MINUTES, LATE_TOLERANCE).
 
 ## Sensor Health Score (0–100, per station) — USP 7
 Rolling composite: starts at 100, decays with (a) trailing data_quality shortfall,
@@ -84,12 +118,35 @@ Rules 1–3 are score-based. Rules 4–6 are STRUCTURAL and answered on the raw
 reading before scoring can help — rule 4 especially: a frozen sensor has zero
 variance, so its temporal z-score sits near 0 however wrong the held value is,
 and the score-based rules alone caught only 62% of injected stuck faults.
-Flatline is detected over a SHORT trailing window (5 readings); the full
-24-reading history still contains pre-fault variation and hides a fresh freeze.
+Flatline is detected over a SHORT trailing window; the full 24-reading history
+still contains pre-fault variation and hides a fresh freeze. The required run of
+identical readings is PER PARAMETER, because sensor resolution differs and a
+fixed 5 was measurably wrong: archived humidity is quantised to whole percent and
+genuinely holds one value for five straight hours in 0.27% of real windows, which
+produced false STUCK verdicts on untouched data. Measured natural rates by run
+length — temp 0.013% at 5 and 0.002% at 6; humidity 0.272% at 5 and 0.006% at 8 —
+give FLATLINE_MIN_RUN = {temp 6, humidity 8, pressure 5, wind_speed 5}. Requiring
+companions to move by a fraction of their own spread was tried instead and
+rejected: it removes only 43% of the natural humidity flatlines while also
+rejecting genuine freezes that happen during a calm hour. At whole-percent
+resolution a freeze simply is not distinguishable from calm air any sooner, and
+the extra readings of latency are the honest price.
 
 A 7th outcome exists in the implementation: SUSPICIOUS - MONITOR, returned in
 the 0.40–0.69 band where a deviation is real but below the action threshold.
 The frontend must handle it alongside the six above.
+
+The band gate applies to ISOLATED stations too, and getting that wrong was
+expensive. Because an isolated station has no spatial evidence, cross-sensor
+consistency is its only discriminator — but testing that channel BEFORE the
+High/Critical gate let such a station be declared SENSOR MALFUNCTION while still
+in the Suspicious band, which rule 1 reserves for High/Critical. On a clean
+replay month, 53 of the 70 false sensor-fault verdicts were exactly this
+(isolated, magnitude 0.40–0.69) against zero from clustered stations, which were
+gated correctly. A typical row read temporal 0.26 / cross 1.00 / magnitude 0.43:
+the station's own history says nothing is wrong, and "monitor" is the honest
+answer rather than "dispatch an engineer". Gating isolated stations the same way
+cut readings that blame a healthy sensor from 1.30% to 0.33%.
 
 Every output includes: cause, confidence, evidence list, recommended action.
 
@@ -145,10 +202,29 @@ Suspicious=2), not raw recency.
       keys off.
     - likely_cause = the RCA VERDICT (SENSOR MALFUNCTION, POTENTIAL GENUINE
       METEOROLOGICAL EVENT, etc). This is what SkyGuard Explains displays.
+  Shape is inferred from the station's recent TRAJECTORY, and that trajectory is
+  read off the UNCLAMPED statistic. On the clamped 0–1 score a drift announces
+  itself for a few readings and then stops: once the ramp pushes the score to
+  1.00 the whole window reads 1.00, the rise from the window's head to its tail
+  collapses to zero, and the shape flips back to "Spike" exactly when the fault
+  is most severe. Observed on an injected drift at Jaipur — Drift through tick
+  11, then Spike at 12 and 13, while the raw statistic was still climbing 2.02 →
+  2.66 → 3.20 → 3.67. Because shape is revised every reading, the alert ended its
+  life offering the operator "Not an anomaly – genuine event" for a ramping
+  sensor.
   A Spike whose verdict is SENSOR MALFUNCTION still offers the event-shaped
   Override reasons, because the operator is being asked "was this real weather?"
   — a question that only makes sense for a spike or a regional event, never for
   a stuck sensor.
+  Score/severity are a HIGH-WATER MARK and only ever rise; shape, verdict and
+  evidence are the CURRENT INTERPRETATION and are revised on every reading.
+  Conflating the two was a real bug: revision used to be gated on a rising
+  score, so an alert kept whatever the first reading over threshold looked like.
+  An injected freeze stayed filed as "Spike" for its whole life and therefore
+  offered the operator "Not an anomaly – genuine event" for a sensor that was
+  plainly dead. A fault only shows what it is over time — a drift looks like a
+  spike until it keeps climbing, a freeze is invisible until enough identical
+  readings accumulate.
 Store Reading + AnomalyScore + Alert in Supabase (hosted PostgreSQL 17,
 ap-south-1 Mumbai). TimescaleDB is NOT used: 8 stations is ~12k rows/day, where
 a BRIN index on timestamp covers the dashboard's time-range queries and a
@@ -234,6 +310,17 @@ cannot know an injection happened.
   for the 8 stations, ~1 hour of history per 2 seconds. Real correlations, real
   diurnal cycles, real regional fronts, and fast enough to look live. Fetched
   free and keyless from the Open-Meteo archive by ml/train_skyguard.ipynb.
+  The replay applies exactly the cleaning the notebook applies before fitting
+  (physically impossible values to NaN, short gaps interpolated). Skipping it is
+  a train/serve skew: a junk row in the archive surfaced as a DATA CORRUPTION
+  verdict no sensor caused. Injected corruption still reaches the detector,
+  because the injector runs after the source — that is the point of the layering.
+  When the tape runs out it loops back to the START OF THE REPLAY WINDOW, not to
+  index 0. Index 0 is the beginning of the archive, which the models were fitted
+  on; replaying training rows makes every residual optimistically small and
+  flatters the detector. The loop is also a discontinuity — the next reading is a
+  year from the last — so the source flags it and the pipeline drops the rolling
+  windows rather than scoring across the seam and turning the whole map red.
 - FALLBACK (`SOURCE=simulator`): procedural random walk seeded from
   baselines.json. Parameters are DERIVED from temperature, never drawn
   independently — independent draws produce readings that are individually

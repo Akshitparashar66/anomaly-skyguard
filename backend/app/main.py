@@ -58,9 +58,20 @@ class OverrideRequest(BaseModel):
 # --- health / meta ----------------------------------------------------------
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "scoring_enabled": pipeline.engine.ready,
+    eng = pipeline.engine
+    return {"status": "ok", "scoring_enabled": eng.ready,
             "source": type(pipeline.source).__name__, "ticks": pipeline.tick_count,
             "active_faults": len(pipeline.injector.active()),
+            # Whether a severity band still means what it claims. Uncalibrated,
+            # the engine compares a worst-of-four statistic against cutoffs
+            # measured for a single channel and over-reports about fivefold, so
+            # this is not cosmetic -- it says whether to trust the badges.
+            "calibration": {
+                "bootstrapped": bool(eng.calibration.get("magnitude_knots")),
+                "window": eng.calibration.get("window"),
+                "adapted_to_live_data": eng.adapted,
+                "samples": len(eng._obs),
+            },
             # Worth watching on demo day: sockets accumulate on every page
             # reload, and a stuck one used to stall the whole pipeline.
             "live_clients": len(manager.active)}

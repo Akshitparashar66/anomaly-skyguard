@@ -20,6 +20,9 @@ skyguard_artifacts.zip
 backend/app/data/*.csv
 backend/*.db
 backend/ml_artifacts/models.joblib
+# Calibration cache: derived from the replay CSV + models, rebuilt on demand and
+# fingerprinted against them. Machine-local, and stale the moment either changes.
+backend/ml_artifacts/calibration.json
 
 # Playwright MCP scratch output
 .playwright-mcp/

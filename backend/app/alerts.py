@@ -1,7 +1,7 @@
 """Alert generation, de-duplication, station health, and email notification."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any
 import smtplib
 import threading
@@ -30,6 +30,7 @@ class AlertService:
     def __init__(self) -> None:
         self._quality: dict[str, list[bool]] = {}
         self._clean: dict[tuple[str, str], int] = {}
+        self._last_ts: dict[str, datetime] = {}
 
     # -- persistence ---------------------------------------------------------
     def persist_tick(self, db: Session, scored: list[dict[str, Any]]) -> list[Alert]:
@@ -98,27 +99,40 @@ class AlertService:
                   if (obs is not None and expected is not None) else None)
 
         if existing is not None:
-            # Escalate in place; never silently downgrade a live alert.
-            if sc["final_score"] > existing.anomaly_score:
+            # Two different kinds of field, and conflating them was a bug.
+            #
+            # Score and severity are a HIGH-WATER MARK: they record how bad the
+            # episode got, so they only ever rise. Never silently downgrade a
+            # live alert.
+            escalated = sc["final_score"] > existing.anomaly_score
+            if escalated:
                 existing.anomaly_score = sc["final_score"]
                 existing.severity = sc["severity"]
                 existing.confidence = sc["confidence"]
-                existing.likely_cause = sc["likely_cause"]
-                # The SHAPE has to be revised too. An alert usually opens on the
-                # first reading over threshold, before the fault has shown what
-                # it is -- a drift looks like a spike until it keeps climbing,
-                # and a freeze is not visible until enough identical readings
-                # accumulate. Freezing alert_type at creation time pins the
-                # Override dropdown to whatever the noise looked like.
-                existing.alert_type = sc.get("alert_type", existing.alert_type)
-                existing.recommended_action = RECOMMENDED.get(
-                    sc["likely_cause"], existing.recommended_action)
-                existing.evidence = sc["evidence"]
-                existing.observed_value = obs
-                existing.change = change
-                existing.timestamp = sc["timestamp"]
-                return existing
-            return None
+
+            # Shape, verdict and evidence are the CURRENT INTERPRETATION and
+            # must be revised on every reading, not only on a new peak. An alert
+            # opens on the first reading over threshold, before the fault has
+            # shown what it is: a drift looks like a spike until it keeps
+            # climbing, and a freeze is invisible until enough identical
+            # readings accumulate. Gating revision on a rising score pinned both
+            # to whatever the first noisy reading looked like -- an injected
+            # freeze stayed filed as "Spike" for its whole life, which then
+            # offered the operator the event-shaped Override reasons ("genuine
+            # event") for a sensor that was plainly dead.
+            reshaped = (sc.get("alert_type", existing.alert_type) != existing.alert_type
+                        or sc["likely_cause"] != existing.likely_cause)
+            existing.alert_type = sc.get("alert_type", existing.alert_type)
+            existing.likely_cause = sc["likely_cause"]
+            existing.recommended_action = RECOMMENDED.get(
+                sc["likely_cause"], existing.recommended_action)
+            existing.evidence = sc["evidence"]
+            existing.observed_value = obs
+            existing.change = change
+            existing.timestamp = sc["timestamp"]
+            # Only surface it when something an operator would act on changed;
+            # re-broadcasting an unchanged alert every tick is noise.
+            return existing if (escalated or reshaped) else None
 
         alert = Alert(
             station_id=sc["station_id"], timestamp=sc["timestamp"],
@@ -180,11 +194,40 @@ class AlertService:
 
     # -- data quality + health (USP 7) --------------------------------------
     def _record_quality(self, sc: dict[str, Any]) -> None:
-        """data_quality = valid readings / expected readings, computed live."""
-        ok = not sc["problems"]
-        buf = self._quality.setdefault(sc["station_id"], [])
-        buf.append(ok)
+        """data_quality = valid readings / EXPECTED readings, computed live.
+
+        Two ways to fail, and for a long time only the first was counted:
+
+        * not valid  -- outside the sensor's physical range, or absent entirely.
+        * not on schedule -- CLAUDE.md's definition is per expected reading, so
+          a station reporting once every three hours on an hourly schedule has
+          delivered one reading where three were due. Counting only what arrived
+          scored it a perfect 100%, which is precisely backwards: an
+          intermittent station looked healthier than one reporting reliably with
+          a little noise. Missed slots are charged against the station.
+        """
+        sid = sc["station_id"]
+        buf = self._quality.setdefault(sid, [])
+
+        ts = sc.get("timestamp")
+        prev = self._last_ts.get(sid)
+        if isinstance(ts, datetime) and isinstance(prev, datetime):
+            gap = (ts - prev).total_seconds() / 60.0
+            expected = config.EXPECTED_INTERVAL_MINUTES
+            if expected > 0 and gap > expected * config.LATE_TOLERANCE:
+                # One entry per slot that should have been filled and was not.
+                missed = min(int(gap / expected) - 1, 100)
+                buf.extend([False] * max(missed, 0))
+        if isinstance(ts, datetime):
+            self._last_ts[sid] = ts
+
+        buf.append(not sc["problems"])
         del buf[:-100]
+
+    def reset_schedule(self) -> None:
+        """Forget when each station last reported. Called after the feed jumps in
+        time, so the seam is not charged to every station as missed slots."""
+        self._last_ts.clear()
 
     def data_quality(self, station_id: str) -> float:
         buf = self._quality.get(station_id)

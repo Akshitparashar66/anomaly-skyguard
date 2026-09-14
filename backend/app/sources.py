@@ -11,9 +11,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 import json
-import math
 import random
 
 from . import config
@@ -33,12 +32,28 @@ class ReplaySource:
             )
         df = pd.read_csv(csv_path, parse_dates=["timestamp"])
         df = df[df.station_id.isin(config.STATIONS)]
+        # Exactly the cleaning the notebook applies before fitting. Replaying
+        # rows the models were never shown in this form is a train/serve skew:
+        # a physically impossible value left in the archive surfaces as a DATA
+        # CORRUPTION verdict that no sensor caused, and a one-hour gap left as
+        # NaN shortens the rolling window the temporal knots were measured on.
+        # Injected corruption still reaches the detector -- the injector runs
+        # after this, which is the whole point of keeping it a separate layer.
+        for p, (lo, hi) in config.PHYS.items():
+            if p in df.columns:
+                df.loc[~df[p].between(lo, hi), p] = float("nan")
+        df = df.drop_duplicates(["station_id", "timestamp"]).sort_values("timestamp")
         self._wide = {p: df.pivot(index="timestamp", columns="station_id", values=p)
+                            .interpolate(limit=3)
                       for p in config.PARAMS}
         self.index = self._wide["temp"].index
         start_ts = (pd.Timestamp(start) if start
                     else self.index.max() - pd.Timedelta(days=30))
         self.cursor = int(self.index.searchsorted(start_ts))
+        self.start_cursor = self.cursor
+        # Set for one tick after the tape loops, so the pipeline can drop the
+        # rolling windows instead of scoring across the seam. See tick().
+        self.discontinuity = False
         # per-station cursor offset, so one cluster can be jumped independently
         self.offset: dict[str, int] = {s: 0 for s in config.STATIONS}
         self._regional_left = 0
@@ -111,8 +126,20 @@ class ReplaySource:
 
     # -- iteration -----------------------------------------------------------
     def tick(self) -> list[dict[str, Any]]:
+        self.discontinuity = False
         if self.cursor >= len(self.index) - 1:
-            self.cursor = 0                       # loop the tape; demos run long
+            # Loop the tape; demos run long. Back to the START of the replay
+            # window, NOT to index 0. Index 0 is the beginning of the archive,
+            # which the models were fitted on -- replaying training rows makes
+            # every residual optimistically small and the detector look better
+            # than it is. The replay window is held-out data and stays that way.
+            #
+            # The jump is also a discontinuity: the reading after it is a year
+            # away from the reading before it, and a rolling window spanning the
+            # seam would score the seam itself as an anomaly at every station at
+            # once. The flag tells the pipeline to drop that state.
+            self.cursor = self.start_cursor
+            self.discontinuity = True
         ts = self.index[self.cursor]
         out = []
         for s in config.STATIONS:

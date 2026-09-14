@@ -37,11 +37,44 @@ ROLLING_WINDOW = int(os.getenv("ROLLING_WINDOW", "24"))  # readings kept per sta
 # floor is cheap and protects the legacy basis too.)
 MIN_HISTORY = int(os.getenv("MIN_HISTORY", "18"))
 ALERT_THRESHOLD = float(os.getenv("ALERT_THRESHOLD", "0.40"))
+# How far apart consecutive readings from one station are expected to be, and how
+# much slack before a reading counts as late. data_quality is defined as valid
+# readings over EXPECTED readings, so a station that reports half as often as it
+# should must score 50% even when every value it does send is in range.
+EXPECTED_INTERVAL_MINUTES = float(os.getenv("EXPECTED_INTERVAL_MINUTES", "60"))
+LATE_TOLERANCE = float(os.getenv("LATE_TOLERANCE", "1.5"))
 # Readings inspected by the flatline check. Short on purpose: long enough
 # that natural noise always moves, short enough to spot a fresh freeze.
-FLATLINE_WINDOW = int(os.getenv("FLATLINE_WINDOW", "5"))
+FLATLINE_WINDOW = int(os.getenv("FLATLINE_WINDOW", "8"))
+# How long a parameter must sit at EXACTLY one value before it counts as frozen.
+# Per-parameter because sensor resolution differs: archived humidity is quantised
+# to whole percent and genuinely holds one value for five hours in 0.27% of real
+# windows, which produced false STUCK verdicts on untouched data. At the
+# resolutions below the natural rate is <= 0.006%. Longer runs cost detection
+# latency, which is the honest trade -- a whole-percent sensor simply is not
+# distinguishable from calm air any sooner.
+FLATLINE_MIN_RUN = {"temp": 6, "humidity": 8, "pressure": 5, "wind_speed": 5}
 # Readings used to tell a building drift from a one-off spike.
 SHAPE_WINDOW = int(os.getenv("SHAPE_WINDOW", "6"))
+
+# --- adaptive recalibration -------------------------------------------------
+# The bootstrap calibration is measured on a trailing window of clean held-out
+# data, which is what a deployment has on day one. It then goes stale: measured
+# here, thresholds calibrated on Jul-Nov and deployed into December flagged
+# ~11% of clean readings against a 5% contract, and shortening the calibration
+# window did not help (10.8% at 45 days vs 11.3% at 150) -- the gap is seasonal
+# drift, not a stale window. So the bands are re-derived from what the network
+# is actually producing.
+#
+# ADAPT_WINDOW is deliberately long. Calibrating on observed traffic means
+# genuine anomalies are in the sample, and a threshold that chases them would
+# mask the very events it exists to report. At ~30 days pooled across 8
+# stations, a 12-hour regional event is ~0.2% of the sample and cannot move a
+# 95th percentile; a single permanently-faulty station is capped at 1/8 of it.
+ADAPT_ENABLED = os.getenv("ADAPT_ENABLED", "1") not in ("0", "false", "False")
+ADAPT_WINDOW = int(os.getenv("ADAPT_WINDOW", str(24 * 30 * 8)))
+ADAPT_MIN_SAMPLES = int(os.getenv("ADAPT_MIN_SAMPLES", "2000"))
+ADAPT_EVERY_TICKS = int(os.getenv("ADAPT_EVERY_TICKS", "200"))
 
 STATIONS = {
     "DEL": ("Delhi",      28.6139, 77.2090, "NW"),

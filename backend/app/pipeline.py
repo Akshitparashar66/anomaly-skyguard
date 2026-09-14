@@ -69,6 +69,15 @@ class Pipeline:
     async def tick(self) -> dict[str, Any]:
         raw = self.source.tick()
 
+        # A source that has jumped in time hands back readings that are not the
+        # successors of the last ones. Rolling windows spanning that seam score
+        # it as a network-wide anomaly, so the state goes rather than the seam
+        # being explained away afterwards.
+        if getattr(self.source, "discontinuity", False):
+            self.engine.reset_history()
+            self.alerts.reset_schedule()
+            print("[pipeline] source discontinuity; rolling windows reset")
+
         # 1. inject BEFORE anything inspects the data
         readings, dropped = [], []
         for r in raw:
@@ -81,9 +90,15 @@ class Pipeline:
         # 2. score the surviving readings
         scored = self.engine.score_tick(readings) if readings else []
 
-        # 3. a station that went quiet is RCA rule 5, decided without scoring
+        # 3. a station that went quiet is RCA rule 5, decided without scoring.
+        # It is stamped with the tick's own time, not the wall clock: under
+        # replay those differ by months, and a pseudo-reading carrying real
+        # "now" lands outside every time-range query the dashboard makes and
+        # breaks the schedule arithmetic behind data_quality.
+        tick_ts = next((r["timestamp"] for r in raw if r.get("timestamp")),
+                       datetime.now(timezone.utc))
         for sid in dropped:
-            scored.append(self._comm_failure(sid))
+            scored.append(self._comm_failure(sid, tick_ts))
 
         # 4. push to the dashboard BEFORE persisting.
         #
@@ -144,9 +159,9 @@ class Pipeline:
             db.commit()
             return out
 
-    def _comm_failure(self, station_id: str) -> dict[str, Any]:
+    def _comm_failure(self, station_id: str, ts: datetime | None = None) -> dict[str, Any]:
         return {
-            "station_id": station_id, "timestamp": datetime.now(timezone.utc),
+            "station_id": station_id, "timestamp": ts or datetime.now(timezone.utc),
             "reading": {"station_id": station_id}, "problems": ["all:no-data"],
             "isolated": not config.NEIGHBORS[station_id], "parameter": "temp",
             "temporal_score": 0.0, "spatial_score": 0.5, "cross_sensor_score": 0.0,

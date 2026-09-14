@@ -36,7 +36,18 @@ class DetectionEngine:
         self.models: dict[str, Any] = {}
         self.ready = False
         self.temporal_basis = "raw"
-        self.history: dict[str, deque] = defaultdict(lambda: deque(maxlen=config.ROLLING_WINDOW))
+        self.calibration: dict[str, Any] = {}
+        self._mag_knots: list[float] = []
+        self._param_knots: dict[str, list[float]] = {}
+        self.adapted = False
+        self._obs: deque = deque(maxlen=config.ADAPT_WINDOW)
+        self._since_adapt = 0
+        # One longer than the window: _rolling() drops the current reading, and
+        # the notebook's rolling(24).shift(1) averages the 24 readings BEFORE
+        # the one being scored. A maxlen of exactly ROLLING_WINDOW leaves 23 and
+        # quietly scores against a shorter window than the knots were measured on.
+        self.history: dict[str, deque] = defaultdict(
+            lambda: deque(maxlen=config.ROLLING_WINDOW + 1))
         self.recent: dict[str, deque] = defaultdict(lambda: deque(maxlen=config.SHAPE_WINDOW))
         self.last_seen: dict[str, datetime] = {}
         self._load_models()
@@ -62,6 +73,39 @@ class DetectionEngine:
         print(f"[engine] loaded {len(self.models.get('cross', {}))} cross-sensor models, "
               f"{len(self.models.get('spatial', {}))} spatial, "
               f"{len(self.models.get('temporal', {}))} temporal")
+        self._load_calibration()
+
+    def _load_calibration(self) -> None:
+        """Station-level calibration. See calibration.py for why it is required:
+        the per-channel knots describe ONE parameter's channel, and the engine
+        decides on the worst of four. Without this the bands overstate their own
+        false-alarm rate by roughly five times."""
+        from . import calibration
+        try:
+            self.calibration = calibration.load_or_build(self.models)
+        except Exception as e:                      # noqa: BLE001
+            print(f"[engine] station calibration unavailable ({e}); "
+                  f"falling back to raw per-channel thresholds")
+            self.calibration = {}
+        self._mag_knots = self.calibration.get("magnitude_knots") or []
+        self._param_knots = self.calibration.get("param_knots") or {}
+        if self._mag_knots:
+            w = self.calibration.get("window", {})
+            print(f"[engine] station calibration on {w.get('hours')}h of held-out "
+                  f"clean data ({w.get('from')} -> {w.get('to')}); "
+                  f"magnitude knots {[round(v, 3) for v in self._mag_knots]}")
+        else:
+            print("[engine] WARNING: no station calibration -- severity bands will "
+                  "over-report. Provide the replay CSV to calibrate.")
+
+    def _calibrate(self, value: float, knots: list[float],
+                   headroom: bool = False) -> float:
+        """Raw statistic -> calibrated 0-1 through clean-data quantiles. Identity
+        when no calibration is available, so the system degrades loudly but
+        keeps running."""
+        if not knots:
+            return value
+        return float(self.sg.score_from_knots(value, knots, headroom))
 
     # -- validation ----------------------------------------------------------
     def validate(self, reading: dict[str, Any]) -> list[str]:
@@ -177,13 +221,29 @@ class DetectionEngine:
         # compare the tail of the window against its head: a rising trajectory
         # over a persistently non-quiet window is a drift; a spike is one reading
         # standing alone with normal readings on both sides of it.
+        #
+        # The trend is measured on the UNCLAMPED statistic. Measured on the
+        # clamped score a drift announces itself for a few readings and then
+        # stops: once the ramp pushes the score to 1.00 the whole window reads
+        # 1.00, late - early collapses to zero, and the shape flips back to
+        # "Spike" exactly when the fault is most severe. Observed on an injected
+        # drift at Jaipur -- Drift through tick 11, then Spike at 12 and 13,
+        # while the raw statistic was still climbing 2.02 -> 2.66 -> 3.20 ->
+        # 3.67. The alert therefore ended its life offering the operator the
+        # event-shaped Override reasons for a ramping sensor.
         hist = list(self.recent[station])
         if len(hist) >= config.SHAPE_WINDOW:
             third = max(1, len(hist) // 3)
-            early = sum(hist[:third]) / third
-            late = sum(hist[-third:]) / third
-            active = sum(1 for v in hist if v >= 0.20)
-            if active >= len(hist) * 0.6 and late - early >= 0.10:
+            early = sum(v[1] for v in hist[:third]) / third
+            late = sum(v[1] for v in hist[-third:]) / third
+            active = sum(1 for v in hist if v[0] >= 0.20)
+            # Threshold expressed against the calibrated spread rather than as a
+            # bare constant, because the raw statistic has no fixed scale: a
+            # tenth of the distance from a typical clean reading to the
+            # Suspicious cutoff.
+            span = ((self._mag_knots[1] - self._mag_knots[0])
+                    if len(self._mag_knots) >= 2 else 1.0)
+            if active >= len(hist) * 0.6 and late - early >= 0.10 * span:
                 return "Drift"
         return "Spike"
 
@@ -208,7 +268,62 @@ class DetectionEngine:
         out = []
         for r in readings:
             out.append(self._score_one(r, by_station, devs))
+        self._observe(out)
         return out
+
+    def reset_history(self) -> None:
+        """Drop per-station rolling state after a discontinuity in the feed.
+
+        Scoring across a seam -- a replay loop, a long outage, a backfill --
+        compares readings that are not adjacent in time. Every station trips at
+        once and the whole map goes red for a window's worth of ticks. The
+        calibration sample is deliberately NOT cleared: it describes the
+        detector's behaviour, which the seam has not changed.
+        """
+        self.history.clear()
+        self.recent.clear()
+        self.last_seen.clear()
+
+    # -- adaptive recalibration ----------------------------------------------
+    def _observe(self, scored: list[dict[str, Any]]) -> None:
+        """Keep the severity bands honest as conditions move away from the
+        window they were calibrated on.
+
+        Only structurally clean readings are sampled. A reading that is frozen,
+        out of range or missing is excluded because its score is a floor the
+        pipeline imposed, not a measurement of ordinary variation -- feeding
+        those back would ratchet the thresholds upward every time a sensor
+        broke.
+        """
+        if not (config.ADAPT_ENABLED and self._mag_knots):
+            return
+        for sc in scored:
+            if sc.get("warming_up") or sc.get("problems") or sc.get("flatline"):
+                continue
+            raw = sc.get("_raw_magnitude")
+            if raw is not None:
+                self._obs.append(float(raw))
+
+        self._since_adapt += 1
+        if (self._since_adapt >= config.ADAPT_EVERY_TICKS
+                and len(self._obs) >= config.ADAPT_MIN_SAMPLES):
+            self._since_adapt = 0
+            self._refresh_knots()
+
+    def _refresh_knots(self) -> None:
+        import numpy as np
+        from .calibration import KNOT_Q
+        v = np.asarray(self._obs, dtype=float)
+        v = v[np.isfinite(v)]
+        if v.size < config.ADAPT_MIN_SAMPLES:
+            return
+        k = [float(x) for x in np.percentile(v, KNOT_Q)]
+        for i in range(1, len(k)):
+            k[i] = max(k[i], k[i - 1] + 1e-6)
+        self._mag_knots = k
+        self.adapted = True
+        print(f"[engine] recalibrated severity bands on {v.size} recent clean "
+              f"readings; magnitude knots {[round(x, 3) for x in k]}")
 
     def _score_one(self, r: dict[str, Any], by_station: dict[str, dict],
                    devs: dict[str, dict[str, float]]) -> dict[str, Any]:
@@ -241,80 +356,129 @@ class DetectionEngine:
             prim = [w[p] for w in window if w.get(p) is not None]
             others = {q: [w[q] for w in window if w.get(q) is not None]
                       for q in config.MODELED if q != p}
-            if sg.is_flatline(prim, others):
+            if sg.is_flatline(prim, others,
+                              min_len=config.FLATLINE_MIN_RUN.get(p, 5)):
                 flat_param = p
                 break
 
-        best = None
+        cands: dict[str, dict[str, Any]] = {}
         per_param: dict[str, float] = {}
+        pp_head: dict[str, float] = {}          # unclamped, station statistic only
         for p in config.MODELED:
             if r.get(p) is None:
                 continue
+            # Each channel is computed once WITH headroom, then clamped for
+            # display. Clamping is exact below the top knot, so the published
+            # score is unchanged; the unclamped value exists only so the
+            # station-level maximum stays ordered in the tail and can be
+            # calibrated at all.
             mean, std = self._rolling(s, p)
             tv = self._temporal_value(s, p, r[p], ts)
-            t = (sg.temporal_score(tv, mean, std, self.models["temporal"][(s, p)])
-                 if mean is not None and tv is not None else 0.0)
+            t_h = (sg.temporal_score(tv, mean, std, self.models["temporal"][(s, p)],
+                                     headroom=True)
+                   if mean is not None and tv is not None else 0.0)
 
             if isolated or p not in devs.get(s, {}):
-                sp = 0.5
+                sp_h = 0.5
             else:
                 nb = [devs[n][p] for n in config.NEIGHBORS[s]
                       if p in devs.get(n, {})]
-                sp = sg.spatial_score(devs[s][p], nb,
-                                      self.models["spatial"].get((s, p), [0, 1, 2, 3]),
-                                      isolated=not nb)
+                sp_h = sg.spatial_score(devs[s][p], nb,
+                                        self.models["spatial"].get((s, p), [0, 1, 2, 3]),
+                                        isolated=not nb, headroom=True)
 
             pred = self._cross_pred(s, p, r, tfeat)
             if pred is None:
-                c = 0.0
+                c_h = 0.0
             else:
                 knots = self.models["cross"][(s, p)][1]
-                c = sg.score_from_knots(r[p] - pred, knots)
+                c_h = sg.score_from_knots(r[p] - pred, knots, headroom=True)
 
-            final = sg.fuse(t, sp, c, isolated)
-            cand = {"parameter": p, "temporal_score": round(t, 3),
-                    "spatial_score": round(sp, 3), "cross_sensor_score": round(c, 3),
-                    "final_score": round(final, 3), "expected": pred}
+            t, sp, c = (min(t_h, 1.0), min(sp_h, 1.0), min(c_h, 1.0))
+
+            # Fuse, then lift by this parameter's OWN temporal channel before
+            # calibrating. A genuine regional event drives spatial and
+            # cross-sensor to ~0 by definition, so its fused score caps out low
+            # and RCA rule 2 would be unreachable; the event's magnitude lives
+            # in the temporal channel.
+            raw = max(sg.fuse(t_h, sp_h, c_h, isolated, clamp_result=False), t_h)
+            # Calibrated against THIS parameter's own clean spread. The four
+            # parameters do not share a residual scale, so an uncalibrated
+            # comparison is won by whichever sensor is noisiest rather than by
+            # whichever is genuinely most unusual.
+            head = self._calibrate(raw, self._param_knots.get(f"{s}|{p}", []),
+                                   headroom=True)
+            score = min(head, 1.0)
+            pp_head[p] = head
             # Every parameter's score is kept, not just the worst. An alert is
             # keyed on station+parameter, so reporting only the worst parameter
             # leaves an alert raised on humidity with no way to ever see another
             # humidity reading once temp becomes the worst -- it stays open for
             # the life of the process no matter how healthy that sensor gets.
-            per_param[p] = round(final, 3)
-            if best is None or final > best["final_score"]:
-                best = cand
+            cands[p] = {"parameter": p, "temporal_score": round(t, 3),
+                        "spatial_score": round(sp, 3),
+                        "cross_sensor_score": round(c, 3),
+                        "final_score": round(score, 3), "expected": pred}
+            per_param[p] = round(score, 3)
 
-        if best is None:
+        if not cands:
             best = {"parameter": "temp", "temporal_score": 0.0, "spatial_score": 0.5,
                     "cross_sensor_score": 0.0, "final_score": 0.0, "expected": None}
+            magnitude = raw_magnitude = 0.0
+        else:
+            # Rank on the unclamped value: several parameters can sit at exactly
+            # 1.00 once clamped, and the tie would be broken by dict order
+            # rather than by which sensor is actually worst.
+            best = cands[max(pp_head, key=lambda k: pp_head[k])]
+            # The station-level statistic is a MAXIMUM over four parameters, so
+            # it needs its own calibration -- comparing a max-of-four against
+            # cutoffs measured for one channel is the multiple-comparisons
+            # error, and it is what made 24.5% of clean readings flag as
+            # Suspicious or worse. Calibrated here, a band means what CLAUDE.md
+            # says it means: 0.40 = 5% of clean readings, 0.70 = 1%.
+            raw_magnitude = max(pp_head.values())
+            magnitude = self._calibrate(raw_magnitude, self._mag_knots)
 
-        final = best["final_score"]
-        # Severity and the RCA verdict must be read off the SAME number. The
-        # verdict is band-gated on max(final, temporal) -- a genuine regional
-        # event has spatial and cross-sensor near zero by definition, so `final`
-        # alone caps at 0.40 and rule 2 is unreachable. Scoring severity off
-        # `final` while gating the verdict off the magnitude produced rows
-        # labelled "Normal" next to a verdict of "SUSPICIOUS - MONITOR", which
-        # reads as a broken dashboard.
-        magnitude = max(final, best["temporal_score"])
+        # Round BEFORE classifying, not after. The verdict and the severity badge
+        # have to be derived from the identical number: rounding afterwards let a
+        # magnitude of 0.3996 be classified NORMAL and then displayed as 0.400,
+        # which the severity bands read as Suspicious.
+        magnitude = round(magnitude, 3)
         cause = sg.classify(best["temporal_score"], best["spatial_score"],
-                            best["cross_sensor_score"], final, isolated,
-                            flatline=flat_param is not None)
+                            best["cross_sensor_score"], magnitude, isolated,
+                            flatline=flat_param is not None, magnitude=magnitude)
         if "out-of-range" in " ".join(problems):
             cause = "DATA CORRUPTION"
-            final = max(final, 0.95)
-            magnitude = max(magnitude, final)
+            magnitude = max(magnitude, 0.95)
         if flat_param:
-            best["parameter"] = flat_param
+            # Report the FROZEN sensor's own channel scores. Renaming the
+            # parameter while keeping another sensor's temporal/spatial/cross
+            # values produced alerts whose evidence described a different sensor
+            # than the one they named.
+            best = cands.get(flat_param, {**best, "parameter": flat_param})
             # A frozen sensor scores near zero by construction -- there is no
             # deviation to measure. Without a floor the alert would render as
             # "Normal", which is exactly the wrong thing to show an operator.
-            final = max(final, 0.75)
+            magnitude = max(magnitude, 0.75)
+            per_param[flat_param] = max(per_param.get(flat_param, 0.0), 0.75)
 
-        best["final_score"] = round(final, 3)
+        # Severity, confidence, the verdict's band gate and the score on the map
+        # are now all read off this one number. Scoring severity off the fused
+        # value while gating the verdict off a different one produced rows
+        # labelled "Normal" beside a verdict of "POSSIBLE STUCK SENSOR".
+        magnitude = round(magnitude, 3)
+        best = {**best, "final_score": magnitude}
+
+        # Recorded BEFORE the shape is inferred so the trajectory includes the
+        # reading being classified. Both forms are kept: the clamped score for
+        # "is this reading elevated at all", the raw one for "is it still
+        # climbing", which saturation would otherwise hide.
+        self.recent[s].append((magnitude, raw_magnitude))
         shape = self._anomaly_shape(s, best, problems, flat_param is not None, isolated)
-        self.recent[s].append(final)
         return {**base, **best, "per_param": per_param,
+                # Pre-calibration statistic, kept so the bands can be re-derived
+                # from live traffic. Internal: stripped before the wire.
+                "_raw_magnitude": raw_magnitude,
                 "severity": sg.severity(magnitude),
                 "confidence": round(sg.confidence(magnitude), 1),
                 "likely_cause": cause, "alert_type": shape,
