@@ -39,6 +39,30 @@ and floods the dashboard.
 - cross_sensor_score: each sensor is predicted from the station's OTHER sensors
   plus time-of-year; the residual is the score. Real weather moves every sensor
   coherently, a failing sensor breaks the relationship.
+- NEIGHBOUR VETTING. The neighbour MEAN is not robust, and one broken sensor
+  was enough to condemn its whole cluster: on an injected drift at Jaipur, by
+  the 14th reading Delhi's spatial score was pinned at 1.00 and Chandigarh had
+  climbed to 0.90, with nothing wrong with either. That is exactly what the
+  spec's own example use case rules out ("while neighbouring stations show
+  normal conditions"). So a neighbour is dropped from the reference while its
+  own cross-sensor score exceeds NEIGHBOUR_TRUST_MAX (0.70, the High band).
+  The cross-sensor channel is the right filter because it needs no neighbours
+  at all -- it asks only whether a station's own sensors agree with each
+  other -- so using it to vet the neighbour list is NOT circular. A station in
+  genuine regional weather stays internally consistent and is kept, which is
+  what lets a real event still cancel. If every neighbour is excluded the
+  station falls back to the neutral 0.5 and the evidence says so. Measured:
+  CHD 0.90 -> 0.00 while JAI was still correctly caught at 1.00.
+  calibration.py mirrors this exactly -- a calibration that averaged
+  neighbours unconditionally would describe a statistic the engine never
+  produces, which is the same train/serve skew class as the replay cleaning
+  and the rolling-window length.
+- The published final_score is ALWAYS clamped to 0-1, including when
+  calibration is unavailable. _calibrate is the identity with no knots, and
+  the statistic it passes through is an unbounded maximum of
+  headroom-extended channel scores: a reading was observed publishing
+  final_score = 395.99 beside a severity of "Critical". Degrading loudly
+  means saying so at startup, not emitting numbers off the end of the scale.
 - final_score = 0.4×temporal + 0.3×spatial + 0.3×cross_sensor
   (temporal weighted highest — a station's own history is the most reliable
   baseline when spatial coverage is sparse; have this ready for judges)
@@ -76,8 +100,20 @@ and floods the dashboard.
       sample, and a threshold that chases them would mask the events it exists to
       report. At ~30 days pooled over 8 stations a 12-hour regional event is
       ~0.2% of the sample and cannot move a 95th percentile.
+  A station the detector has already judged FAULTY is excluded from the
+  adaptation sample. The "capped at 1/8 of the sample" argument above holds
+  for the median but NOT for the upper knots, which live in the top 1% and so
+  sit entirely inside a faulty station's contribution: a sustained drift
+  pushed the 99th/99.5th knots from 1.60/2.24 to 10.71/13.55, after which
+  nothing short of that same drift could ever reach Critical again. Excluding
+  by verdict is mildly circular but self-correcting in the SAFE direction --
+  it can only remove large values, which lowers the knots and increases
+  sensitivity. A genuine weather event is not excluded, because its verdict is
+  not a fault. Measured after the fix: a 400-tick sustained fault moves the
+  top knot 1.18x, and a new fault elsewhere still reaches Critical at 1.00.
   GET /health reports whether the bands are bootstrapped, what window they came
-  from, and whether they have adapted — i.e. whether to trust the badges.
+  from, whether they have adapted, and which parameters are being scored —
+  i.e. whether to trust the badges.
 - Band gating for RCA uses max(final_score, temporal_score), not final_score
   alone. A genuine regional event has spatial ≈ 0 and cross-sensor ≈ 0 by
   definition, so its final_score caps at 0.40 and RCA rule 2 would be
@@ -100,11 +136,134 @@ and floods the dashboard.
   looked healthier than a reliable station with a little noise. Missed slots are
   charged against the station (EXPECTED_INTERVAL_MINUTES, LATE_TOLERANCE).
 
-## Sensor Health Score (0–100, per station) — USP 7
+## Sensor Health Score (0-100, per station) - USP 7
 Rolling composite: starts at 100, decays with (a) trailing data_quality shortfall,
 (b) average final_score over the last 24h, (c) a sharp drop when an alert is
 Overridden as "Confirmed sensor fault." Recovers gradually after acknowledgment/
 resolution. New stations with <1 window of history default to 100.
+
+Three things about this were wrong and are worth not re-breaking:
+  * The anomaly term must be the TRAILING 24h AVERAGE, not the instantaneous
+    score. Using the current tick made the term jitter every reading, so the
+    series the degradation forecast fits a line to was mostly noise.
+  * Its weight is (100 - MAINT_THRESHOLD) = 40, chosen so the scale means
+    something: a station pinned at the top of Critical for a full 24h lands
+    exactly on the service threshold. At the previous 6.0 such a station bottomed
+    out at 94/100 and still rendered green, which left health_score unable to
+    tell a dying sensor from a healthy one -- and left the degradation forecast
+    with nothing to project.
+  * WARM-UP READINGS ARE EXCLUDED. A half-filled rolling window cannot produce a
+    temporal score, so a warming station reports ~0 and looks perfect. Letting
+    those into the trailing average seeded health near 100 and then slid it down
+    over the next day as real scores displaced them -- a decline the degradation
+    forecast duly reported as "Degrading" for every station on the map, none of
+    which was. Health is also anchored to the first fully-informed level rather
+    than eased down to it from 100, for the same reason: the glide is an
+    artefact of initialisation and sits inside the trend window for days.
+
+## Predictive maintenance (spec objective 6)
+health_score is a LEVEL. The spec separately asks the system to PREDICT
+degradation, which is a question about the TRAJECTORY -- a station that fell from
+100 to 82 over two days and one that has sat at 82 for a month need opposite
+responses, and the level cannot tell them apart. A least-squares line is fitted
+to the trailing health history and extrapolated to MAINT_THRESHOLD (60), exposed
+at GET /maintenance ordered by urgency.
+
+This is CONDITION-BASED MAINTENANCE -- extrapolating a monitored condition
+indicator -- not a learned time-to-failure model, and it is labelled as such
+everywhere it surfaces. Three guards stop it inventing precision: HEALTH_MIN_FIT
+samples before any projection, R^2 above HEALTH_MIN_R2 so a noisy flat line reads
+as stable, and never a projection beyond HEALTH_MAX_HORIZON_DAYS because a slope
+measured over hours cannot support a forecast measured in months.
+Measured: on 150 ticks of untouched data 7/8 stations report Stable; with a drift
+injected at Jaipur, JAI drops to health 60.2 and is flagged Degrading while all 7
+healthy stations stay Stable.
+
+## Corrected value estimation (spec objective 7)
+Three estimators in falling order of preference, because they fail in different
+circumstances: cross-sensor (strongest, and valid precisely when one sensor has
+failed while its companions have not), then spatial (used when the reading is
+absent entirely -- a comm failure leaves no companion values to predict from),
+then climatology (always available, weakest). Each quotes the 95th percentile of
+its OWN clean residual, so the interval is measured rather than a round number.
+
+Two rules matter more than the estimator:
+  * A correction is offered ONLY when the verdict blames the SENSOR. A reading
+    attributed to genuine weather is passed through untouched -- correcting it
+    would erase the observation the network exists to capture. UNCERTAIN and
+    SUSPICIOUS get none either, because proposing a replacement asserts a fault
+    the detector has explicitly declined to assert. Measured: 0 of 6
+    genuine-event readings during a spliced regional event were offered one.
+  * The raw observation is NEVER overwritten. Corrections travel beside the
+    reading as advice and the operator decides. A meteorological archive cannot
+    undo a value destroyed because a model disagreed with it.
+expected_range is centred on whichever estimator produced a value and is clipped
+to PHYS -- an unclipped band quoted "81.8-104.1%" for humidity, which is not a
+range any hygrometer can report. A flat +/-2 was also wrong for every parameter
+but temperature (the clean cross-sensor band is ~21% for humidity).
+
+## Explainability - exact Shapley attribution
+The spec lists SHAP/LIME as preferable. Both APPROXIMATE Shapley values by
+sampling, but fusion here is additive, f(x) = sum_i w_i x_i, and for an additive
+model the Shapley value has a closed form: phi_i = w_i (x_i - E[x_i]), exactly.
+The baseline E[x_i] is 0.00 for temporal and cross-sensor by construction --
+each channel's calibration maps the MEDIAN clean residual to 0.00, so a typical
+clean reading contributes nothing. An isolated station's spatial channel is
+pinned at 0.5, so its baseline is 0.5 and it attributes exactly zero, which is
+the honest statement that the channel carries no information there.
+So SHAP's guarantees (efficiency, symmetry, dummy) are obtained exactly rather
+than estimated, cheaply enough to attach to every alert rather than to a notebook
+cell. The library is absent because it is unnecessary here, not overlooked.
+
+## Three-parameter mode (CORE_ONLY)
+SIH26073 says "using only" temperature, pressure and relative humidity. The
+default build models a fourth parameter (wind_speed) because a real AWS reports
+it anyway and it sharpens the consistency check -- but "only" is a claim a judge
+can test, so the restriction is a switch rather than a promise.
+Only the CROSS-SENSOR models change: the temporal channel is a rolling z-score of
+one parameter against its own history and the spatial channel compares one
+parameter across stations, so neither ever touched wind and their knots carry
+over unchanged. ml/train_core3.py refits the 24 cross-sensor models on the three
+core parameters; CORE_ONLY=1 loads that overlay and restricts MODELED.
+Measured cost: the clean cross-sensor residual band widens by a median 1.06x, the
+suite passes identically (15/15, 8/8 faults), and the flag rate is marginally
+BETTER (6.93% vs 7.48%). Wind and rainfall add little that time-of-year and the
+other two parameters do not already carry.
+
+## Edge tier (ESP32) - docs/EDGE_ESP32.md
+The node runs the part of the detector that needs only its OWN history -- the
+calibrated temporal channel, the range check and the flatline check -- and uses
+that to decide whether to spend radio power. The spatial channel needs
+neighbours a node cannot see and the cross-sensor channel is ~20 MB of trees, so
+both stay on the server. Do not claim the node "runs the model".
+Measured on 30 days of real ERA5 across 8 stations: at a 6-reading heartbeat the
+node transmits 26.0% of readings, a 74.0% reduction in radio events, and every
+injected fault (spike/drift/stuck/corruption at two stations) still reached the
+server. That second number is what makes the first legitimate.
+The heartbeat cannot be tuned to zero: a drift slow enough for the rolling window
+to adapt to it is invisible locally and is caught centrally, and the heartbeat is
+what guarantees the server still has the data to catch it with.
+SOURCE=ingest stops the pipeline driving its own clock and lets POST /ingest
+supply readings. A node's edge_score is stored as context and NEVER substituted
+for the server's own scoring -- a node whose sensor has failed is in no position
+to grade itself.
+
+## Operational correctness
+- Configured paths resolve against BASE_DIR, not the cwd. .env carries relative
+  paths (REPLAY_CSV=app/data/skyguard_raw.csv is the natural thing to write), and
+  a bare Path() of that means "relative to wherever the process started". Started
+  from the repo root instead of backend/, the CSV was not found, calibration
+  silently became unavailable, and the bands over-reported ~5x while the app
+  booted normally and the dashboard filled. Quietly wrong is worse than refusing
+  to start.
+- init_db() adds columns present on the models but missing from the database
+  (_ensure_columns). create_all creates missing TABLES only and will not touch an
+  existing one, so shipping a new field against an older database leaves every
+  query failing on a column that is not there. Only nullable/defaulted columns
+  are added; anything else is reported and left alone, because silently
+  rewriting a populated column is not something a startup path should do
+  unattended. Full migrations stay out of scope for the same reason TimescaleDB
+  did: an operational dependency for no gain at eight stations.
 
 ## RCA (SkyGuard Explains) decision logic, in order
 1. High/Critical + high spatial + cross-sensor inconsistency → SENSOR MALFUNCTION
@@ -225,6 +384,14 @@ Suspicious=2), not raw recency.
   plainly dead. A fault only shows what it is over time — a drift looks like a
   spike until it keeps climbing, a freeze is invisible until enough identical
   readings accumulate.
+Alert also carries corrected_value + correction_method (advisory; the raw
+reading in `readings` is never overwritten) and `contributions`, the exact
+per-channel Shapley attribution. Station also carries health_trend,
+degradation_state and predicted_maintenance_at. All of these are on the
+CURRENT-INTERPRETATION side of the high-water-mark split: they describe the
+reading in front of us and are revised every tick, unlike score/severity which
+only ever rise.
+
 Store Reading + AnomalyScore + Alert in Supabase (hosted PostgreSQL 17,
 ap-south-1 Mumbai). TimescaleDB is NOT used: 8 stations is ~12k rows/day, where
 a BRIN index on timestamp covers the dashboard's time-range queries and a
@@ -270,6 +437,11 @@ GET /alerts (filter by severity/station/date)
 GET /alerts/export
 POST /alerts/{id}/acknowledge
 POST /alerts/{id}/override (body: reason)
+GET /alerts/{id}/override-options (type-aware vocabulary; the UI must not hardcode it)
+GET /stations/{id}/corrected (series + modelled replacements; raw always returned too)
+GET /maintenance (predicted degradation per station, ordered by urgency)
+POST /ingest (readings pushed from real hardware; SOURCE=ingest)
+GET /health (scoring state, calibration trustworthiness, parameters scored)
 WS /live
 
 ## Frontend pages (consolidated from the spec's 7 to 3, for a 10-day build)

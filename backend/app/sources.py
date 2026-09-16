@@ -243,8 +243,37 @@ class SimulatorSource:
         return out
 
 
+class IngestSource:
+    """No tape at all -- readings arrive by POST /ingest from real hardware.
+
+    SOURCE=ingest is what a field deployment runs. The pipeline's internal clock
+    stops driving the feed and the stations themselves set the cadence, which is
+    the only arrangement that makes sense once the readings are real: an ESP32
+    node wakes on its own schedule, and a node that has gone quiet is a fact to
+    detect (RCA rule 5), not a tick to skip.
+    """
+
+    def __init__(self) -> None:
+        self.offset: dict[str, int] = {s: 0 for s in config.STATIONS}
+        self.discontinuity = False
+
+    def trigger_regional(self, cluster: str, ticks: int = 12) -> dict[str, Any]:
+        raise NotImplementedError(
+            "Regional events are spliced from archived weather. Run SOURCE=replay "
+            "for that demo; with SOURCE=ingest the real stations supply the data."
+        )
+
+    def clear_regional(self) -> None:
+        pass
+
+    def tick(self) -> list[dict[str, Any]]:
+        return []
+
+
 def build_source(kind: str | None = None):
     kind = (kind or config.SOURCE).lower()
+    if kind == "ingest":
+        return IngestSource()
     if kind == "replay":
         try:
             return ReplaySource(start=config.REPLAY_START)

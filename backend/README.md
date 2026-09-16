@@ -83,22 +83,57 @@ separation, which is the discrimination the whole project rests on.
 
 ## Verified
 
-End-to-end against SQLite with the real ERA5 artifacts loaded:
+`verify.py` runs the real pipeline end to end against the ERA5 replay and checks
+every claim the service makes about itself. Current state: **15 passed, 0
+failed**.
 
-| Injection | Peak score | Verdict |
-|---|---|---|
-| spike (Delhi) | 1.00 | SENSOR MALFUNCTION |
-| drift (Bhopal, isolated) | 0.70 | SENSOR MALFUNCTION |
-| stuck (Kolkata, isolated) | 0.75 | POSSIBLE STUCK SENSOR |
-| corruption (Chennai) | 0.95 | DATA CORRUPTION |
-| comm-failure (Pune) | 0.90 | COMMUNICATION FAILURE |
+| Check | Result |
+|---|---|
+| Flag rate at Suspicious on untouched data | 7.66% |
+| Readings blaming a healthy sensor | 0.37% |
+| Injected faults detected with the right shape + override set | 8/8 |
+| Severity and verdict never disagree | 0 rows |
+| Regional event blamed on a sensor | 0 |
+| Three-parameter mode (`CORE_ONLY=1`) | 15/15, 8/8 |
+
+Fault injection, reported as the alert an operator actually sees:
+
+| Injection | Shape | Severity | Verdict |
+|---|---|---|---|
+| spike (Delhi, Chennai) | Spike | Critical | SENSOR MALFUNCTION |
+| drift (Bhopal, Jaipur) | Drift | Critical | SENSOR MALFUNCTION |
+| stuck (Kolkata, Mumbai) | Stuck | Critical | POSSIBLE STUCK SENSOR |
+| corruption (Chennai) | Corruption | Critical | DATA CORRUPTION |
+| comm-failure (Pune) | Comm-failure | High | COMMUNICATION FAILURE |
+
+## Modes
+
+| Env | Effect |
+|---|---|
+| `SOURCE=replay` | accelerated real ERA5 playback (default, demo) |
+| `SOURCE=simulator` | procedural fallback if the CSV is missing |
+| `SOURCE=ingest` | real hardware pushes readings to `POST /ingest` (see `docs/EDGE_ESP32.md`) |
+| `CORE_ONLY=1` | score temperature, humidity and pressure only, per the problem statement's "using only" wording. Needs `python ml/train_core3.py` first. |
 
 ## Known gaps
 
-- **False-alarm rate is ~9.6% on real ERA5**, worst at Chennai (21%). The score
-  calibration in the notebook (`KNOT_Q`) was fitted to ERA5 history, not to
-  whatever the demo actually replays. Re-measure against the running pipeline and
-  re-fit before demo day.
-- `IsolationForest` is loaded but not yet surfaced as RCA evidence.
-- Sensor health decay is implemented; the 24h-window term from CLAUDE.md is
-  approximated by the per-tick anomaly score rather than a true trailing average.
+- **Flag rate is ~7.5% against a 5% contract.** Established as genuine seasonal
+  drift rather than a tunable: calibration measured Jul-Nov and deployed into
+  December flags ~11%, adaptive recalibration pulls it to 7.5%, and neither a
+  shorter calibration window (10.8% at 45 days vs 11.3% at 150) nor a faster
+  adaptation cadence (7.62% vs 7.83%) closes it. The durable fix is a seasonally
+  stratified split in the notebook, which needs a Colab re-run. The operationally
+  meaningful figure -- readings that blame a *healthy sensor* -- is 0.37%.
+- `IsolationForest` is loaded but still not surfaced as RCA evidence.
+- The stored `training_signal` is clean but nothing consumes it; there is no
+  retraining pipeline.
+- Degradation forecasting is condition-based trend extrapolation, not a learned
+  time-to-failure model, and is labelled as such wherever it surfaces.
+
+## Schema changes
+
+`init_db()` adds columns that exist on the models but not yet in the database
+(`_ensure_columns`). `create_all` only creates missing *tables*, so shipping a
+new field against a database made by an earlier version would otherwise leave
+every query failing on a column that is not there. Only nullable/defaulted
+columns are added automatically; anything else is reported and left alone.

@@ -28,6 +28,13 @@ class Station(Base):
     # USP 7: rolling composite, decays with data-quality shortfall and sustained
     # anomaly scores, drops sharply on a confirmed-fault override, recovers slowly.
     health_score: Mapped[float] = mapped_column(Float, default=100.0)
+    # Spec objective 6: predict degradation and maintenance requirement. The
+    # level above says how the station is now; these say where it is heading.
+    # Trend is points of health lost per day (positive = recovering).
+    health_trend: Mapped[float | None] = mapped_column(Float, nullable=True)
+    degradation_state: Mapped[str] = mapped_column(String(16), default="Stable")
+    predicted_maintenance_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class Reading(Base):
@@ -79,6 +86,16 @@ class Alert(Base):
     confidence: Mapped[float] = mapped_column(Float)
     evidence: Mapped[list | None] = mapped_column(JSON, nullable=True)
     recommended_action: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Spec objective 7 / expected output "corrected data estimation". Advisory
+    # only: the raw observation in `readings` is never overwritten. A
+    # meteorological archive cannot undo a value destroyed because a model
+    # disagreed with it, so the correction travels beside the reading and the
+    # operator decides.
+    corrected_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    correction_method: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    # Exact per-channel Shapley attribution of the fused score. Additive model,
+    # so the closed form is exact rather than sampled -- see engine._contributions.
+    contributions: Mapped[list | None] = mapped_column(JSON, nullable=True)
     acknowledged: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(16), default="open", index=True)
     # Operator's override reason. Persisted as a clean training signal; no
@@ -98,4 +115,7 @@ class Alert(Base):
             "recommended_action": self.recommended_action,
             "acknowledged": self.acknowledged, "status": self.status,
             "training_signal": self.training_signal,
+            "corrected_value": self.corrected_value,
+            "correction_method": self.correction_method,
+            "contributions": self.contributions or [],
         }

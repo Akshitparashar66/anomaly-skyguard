@@ -1,7 +1,8 @@
 """Alert generation, de-duplication, station health, and email notification."""
 from __future__ import annotations
 
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timedelta
 from typing import Any
 import smtplib
 import threading
@@ -31,6 +32,13 @@ class AlertService:
         self._quality: dict[str, list[bool]] = {}
         self._clean: dict[tuple[str, str], int] = {}
         self._last_ts: dict[str, datetime] = {}
+        # (timestamp, health) per station, for the degradation trend fit.
+        self._health_hist: dict[str, deque] = {}
+        # Trailing final_score per station -- CLAUDE.md's "average over the last
+        # 24h" term of the health composite.
+        self._score_hist: dict[str, deque] = {}
+        # Stations whose health has been anchored to a real measurement.
+        self._seeded: set[str] = set()
 
     # -- persistence ---------------------------------------------------------
     def persist_tick(self, db: Session, scored: list[dict[str, Any]]) -> list[Alert]:
@@ -93,8 +101,30 @@ class AlertService:
         expected = sc.get("expected")
         obs = sc["reading"].get(sc["parameter"])
         unit = config.UNITS.get(sc["parameter"], "")
-        exp_range = (f"{expected - 2:.1f}-{expected + 2:.1f}{unit}"
-                     if expected is not None else None)
+        correction = sc.get("correction") or {}
+        # Half-width of the expected band. A fixed +/-2 was wrong for every
+        # parameter but temperature: the clean cross-sensor residual band is
+        # ~21% for humidity and ~5hPa for pressure, so a +/-2 band made ordinary
+        # model error look like a gross excursion and every alert read as
+        # far worse than it was. Use the estimator's own measured 95th-percentile
+        # residual, and fall back to +/-2 only when no band was measured.
+        band = correction.get("uncertainty")
+        half = float(band) if band else 2.0
+        # Centre the band on the cross-sensor prediction when there is one,
+        # otherwise on whatever estimator did produce a value. Leaving it empty
+        # whenever the cross-sensor model could not run told the operator
+        # nothing at exactly the moment a corrected estimate existed.
+        if expected is None and correction.get("value") is not None:
+            expected = float(correction["value"])
+        exp_range = None
+        if expected is not None:
+            # Clip to the sensor's physical range. An unclipped band quoted
+            # "81.8-104.1%" for humidity, which is not a range any hygrometer can
+            # report and reads as a bug to the operator being asked to trust it.
+            lo_p, hi_p = config.PHYS.get(sc["parameter"], (float("-inf"), float("inf")))
+            lo = max(expected - half, lo_p)
+            hi = min(expected + half, hi_p)
+            exp_range = f"{lo:.1f}-{hi:.1f}{unit}"
         change = (f"{obs - expected:+.1f}{unit}"
                   if (obs is not None and expected is not None) else None)
 
@@ -129,6 +159,13 @@ class AlertService:
             existing.evidence = sc["evidence"]
             existing.observed_value = obs
             existing.change = change
+            # Correction and attribution describe the reading in front of us, so
+            # they belong with shape and verdict on the current-interpretation
+            # side of the split, not with the high-water-mark score.
+            existing.corrected_value = correction.get("value")
+            existing.correction_method = correction.get("method")
+            existing.contributions = sc.get("contributions") or []
+            existing.expected_range = exp_range
             existing.timestamp = sc["timestamp"]
             # Only surface it when something an operator would act on changed;
             # re-broadcasting an unchanged alert every tick is noise.
@@ -142,6 +179,9 @@ class AlertService:
             anomaly_score=sc["final_score"], likely_cause=sc["likely_cause"],
             confidence=sc["confidence"], evidence=sc["evidence"],
             recommended_action=RECOMMENDED.get(sc["likely_cause"], "Review manually."),
+            corrected_value=correction.get("value"),
+            correction_method=correction.get("method"),
+            contributions=sc.get("contributions") or [],
             status="open")
         db.add(alert)
         db.flush()
@@ -245,14 +285,166 @@ class AlertService:
             st = stations.get(sc["station_id"])
             if st is None:
                 continue
+            if sc.get("warming_up"):
+                # A half-filled rolling window cannot produce a temporal score,
+                # so a warming station reports ~0 and looks perfect. Letting
+                # those into the trailing average seeds health near 100 and then
+                # slides it down over the next day as real scores displace them
+                # -- a decline the degradation forecast duly reported as
+                # "Degrading" for every station on the map, none of which was.
+                # The engine's adaptive recalibration excludes warm-up rows for
+                # the same reason: they measure the pipeline, not the weather.
+                continue
             quality_gap = 100.0 - self.data_quality(sc["station_id"])
-            # Sustained anomaly hurts; a single spike should not gut the score.
-            penalty = 0.35 * quality_gap + 6.0 * sc["final_score"]
+            # CLAUDE.md defines this term as the AVERAGE final_score over the
+            # last 24h, and using the instantaneous score instead was a real
+            # defect, not an approximation: it made the anomaly term jitter with
+            # every reading, so the trailing average that the degradation
+            # forecast fits a line to was mostly noise.
+            buf = self._score_hist.setdefault(
+                sc["station_id"], deque(maxlen=config.ROLLING_WINDOW))
+            buf.append(float(sc["final_score"]))
+            avg_anomaly = sum(buf) / len(buf)
+            # Weight chosen so the scale means something: a station pinned at the
+            # top of the Critical band for a full 24h lands exactly on
+            # MAINT_THRESHOLD, i.e. "service due". At 6.0 such a station bottomed
+            # out at 94/100 and still rendered green, which made health_score
+            # unable to distinguish a dying sensor from a healthy one -- and left
+            # the degradation forecast with nothing to project.
+            penalty = 0.35 * quality_gap + (100.0 - config.MAINT_THRESHOLD) * avg_anomaly
             target = max(0.0, 100.0 - penalty)
-            # Fall fast, recover slowly -- an intermittent sensor should not look
-            # healthy again the moment it behaves for one reading.
-            rate = 0.25 if target < st.health_score else 0.02
-            st.health_score = round(st.health_score + rate * (target - st.health_score), 1)
+            sid = sc["station_id"]
+            if len(buf) < config.ROLLING_WINDOW:
+                # "New stations with <1 window of history default to 100"
+                # (CLAUDE.md). Hold there and record nothing: a health value
+                # derived from three readings is not a measurement, and feeding
+                # it to the trend fit is worse than having no trend at all.
+                continue
+            if sid not in self._seeded:
+                # Anchor to the first fully-informed level rather than easing
+                # down to it from 100.
+                #
+                # Easing manufactures a decline that never happened: the glide
+                # from the default 100 to the station's real level sits inside
+                # the trend window for days afterwards, and the degradation
+                # forecast reads it as a failing sensor. Observed on a fresh
+                # database -- all eight stations reported "Degrading" with
+                # maintenance dates while every one of them was fine.
+                self._seeded.add(sid)
+                st.health_score = round(target, 1)
+            else:
+                # Fall fast, recover slowly -- an intermittent sensor should not
+                # look healthy again the moment it behaves for one reading.
+                rate = 0.25 if target < st.health_score else 0.02
+                st.health_score = round(
+                    st.health_score + rate * (target - st.health_score), 1)
+
+            ts = sc.get("timestamp")
+            if isinstance(ts, datetime):
+                self._health_hist.setdefault(
+                    sid, deque(maxlen=config.HEALTH_HISTORY)).append(
+                        (ts, st.health_score))
+            self._forecast_degradation(st, ts if isinstance(ts, datetime) else None)
+
+    # -- degradation forecast (spec objective 6) -----------------------------
+    def _forecast_degradation(self, st: Station, ts: datetime | None) -> None:
+        """Project the health trajectory forward to the service threshold.
+
+        CLAUDE.md's health score is a LEVEL: it says how a station is behaving
+        now. The spec separately asks the system to *predict* degradation and
+        maintenance requirement, which is a question about the trajectory. A
+        sensor that has fallen from 100 to 82 over two days and one that has sat
+        at 82 for a month need opposite responses, and the level cannot tell
+        them apart.
+
+        A least-squares line is fitted to the trailing health history and
+        extrapolated to MAINT_THRESHOLD. Three guards keep it from inventing
+        precision it does not have:
+
+        * at least HEALTH_MIN_FIT samples, so a couple of bad readings cannot
+          establish a trend;
+        * R^2 above HEALTH_MIN_R2, so a noisy flat line is reported as stable
+          rather than as a slow decline that happens to fit;
+        * never projected beyond HEALTH_MAX_HORIZON_DAYS -- a slope measured
+          over hours does not support a forecast measured in months.
+
+        This is condition-based maintenance (extrapolating a monitored condition
+        indicator), not a learned time-to-failure model, and it is labelled as
+        such wherever it surfaces.
+        """
+        hist = self._health_hist.get(st.station_id)
+        if not hist or not isinstance(ts, datetime):
+            return
+        if len(hist) < config.HEALTH_MIN_FIT:
+            st.health_trend = None
+            st.degradation_state = "Stable"
+            st.predicted_maintenance_at = None
+            return
+
+        t0 = hist[0][0]
+        xs = [(t - t0).total_seconds() / 3600.0 for t, _ in hist]   # hours
+        ys = [v for _, v in hist]
+        n = len(xs)
+        mx, my = sum(xs) / n, sum(ys) / n
+        sxx = sum((x - mx) ** 2 for x in xs)
+        if sxx < 1e-9:
+            return
+        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx   # points/hour
+        intercept = my - slope * mx
+        ss_tot = sum((y - my) ** 2 for y in ys)
+        ss_res = sum((y - (slope * x + intercept)) ** 2 for x, y in zip(xs, ys))
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
+
+        per_day = slope * 24.0
+        st.health_trend = round(per_day, 2)
+
+        if st.health_score <= config.MAINT_THRESHOLD:
+            # Already below the service threshold -- this is not a forecast any
+            # more, it is a finding, and it should not wait on a trend fit.
+            st.degradation_state = "Service due"
+            st.predicted_maintenance_at = ts
+            return
+
+        declining = (-per_day) >= config.HEALTH_DEGRADE_SLOPE and r2 >= config.HEALTH_MIN_R2
+        if not declining:
+            st.degradation_state = "Stable"
+            st.predicted_maintenance_at = None
+            return
+
+        hours = (st.health_score - config.MAINT_THRESHOLD) / (-slope)
+        if hours <= 0 or hours > config.HEALTH_MAX_HORIZON_DAYS * 24:
+            # Declining, but too slowly to name a date without overstating the
+            # evidence. Say "degrading" and leave the date empty.
+            st.degradation_state = "Degrading"
+            st.predicted_maintenance_at = None
+            return
+        st.degradation_state = "Degrading"
+        st.predicted_maintenance_at = ts + timedelta(hours=hours)
+
+    def maintenance_report(self, db: Session) -> list[dict[str, Any]]:
+        """Everything the spec's 'predict sensor degradation and maintenance
+        requirements' asks for, per station, newest-first by urgency."""
+        rows = []
+        for st in db.scalars(select(Station)).all():
+            hist = self._health_hist.get(st.station_id) or []
+            rows.append({
+                "station_id": st.station_id, "name": st.name,
+                "health_score": st.health_score,
+                "data_quality": self.data_quality(st.station_id),
+                "health_trend_per_day": st.health_trend,
+                "degradation_state": st.degradation_state,
+                "predicted_maintenance_at": (st.predicted_maintenance_at.isoformat()
+                                             if st.predicted_maintenance_at else None),
+                "samples": len(hist),
+                "basis": "least-squares trend on trailing health history, "
+                         "extrapolated to the service threshold "
+                         f"({config.MAINT_THRESHOLD:.0f}); condition-based, "
+                         "not a learned failure model",
+            })
+        order = {"Service due": 0, "Degrading": 1, "Stable": 2}
+        rows.sort(key=lambda r: (order.get(r["degradation_state"], 3),
+                                 r["health_score"]))
+        return rows
 
     def penalise_confirmed_fault(self, db: Session, station_id: str) -> None:
         st = db.get(Station, station_id)

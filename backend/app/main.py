@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 import io
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -55,6 +55,32 @@ class OverrideRequest(BaseModel):
     reason: str
 
 
+class IngestReading(BaseModel):
+    """One reading pushed in from real hardware (see edge/skyguard_edge.ino).
+
+    Only the three parameters SIH26073 names are required -- that is exactly
+    what a BME280 on an ESP32 node reports. Wind and rainfall are optional and
+    simply absent on a node that has no anemometer.
+    """
+    station_id: str
+    timestamp: datetime | None = None
+    temp: float | None = None
+    humidity: float | None = None
+    pressure: float | None = None
+    wind_speed: float | None = None
+    wind_dir: float | None = None
+    rainfall: float | None = None
+    # What the node's own on-device triage concluded. Recorded for comparison,
+    # never trusted: the server re-derives every score from the raw reading, so a
+    # compromised or miscalibrated node cannot talk its way out of an alert.
+    edge_score: float | None = None
+    edge_reason: str | None = None
+
+
+class IngestBatch(BaseModel):
+    readings: list[IngestReading]
+
+
 # --- health / meta ----------------------------------------------------------
 @app.get("/health")
 def health() -> dict[str, Any]:
@@ -71,6 +97,15 @@ def health() -> dict[str, Any]:
                 "window": eng.calibration.get("window"),
                 "adapted_to_live_data": eng.adapted,
                 "samples": len(eng._obs),
+            },
+            # SIH26073 specifies detection "using only" temperature, pressure and
+            # humidity. `core_only` says whether this process is running that
+            # restricted configuration, and `scored_parameters` is the ground
+            # truth rather than a claim.
+            "parameters": {
+                "core_only": eng.core_only,
+                "scored": list(config.MODELED),
+                "cross_sensor_predictors": (eng.models.get("cross_cols", {}) or {}).get("temp"),
             },
             # Worth watching on demo day: sockets accumulate on every page
             # reload, and a stuck one used to stall the whole pipeline.
@@ -89,6 +124,11 @@ def list_stations(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "station_id": st.station_id, "name": st.name, "lat": st.lat, "lng": st.lng,
             "cluster_id": st.cluster_id, "health_score": st.health_score,
             "data_quality": pipeline.alerts.data_quality(st.station_id),
+            # Where the station is heading, not just where it is (objective 6).
+            "health_trend": st.health_trend,
+            "degradation_state": st.degradation_state,
+            "predicted_maintenance_at": (st.predicted_maintenance_at.isoformat()
+                                         if st.predicted_maintenance_at else None),
             "neighbors": config.NEIGHBORS[st.station_id],
             "severity": cur.get("severity", "Normal"),
             "warming_up": bool(cur.get("warming_up")),
@@ -97,6 +137,16 @@ def list_stations(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "latest": cur.get("reading", {}),
         })
     return out
+
+
+@app.get("/maintenance")
+def maintenance(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    """Predicted sensor degradation and maintenance requirement, per station.
+
+    Ordered by urgency (service due, then degrading, then stable), so the top of
+    the list is the dispatch queue.
+    """
+    return pipeline.alerts.maintenance_report(db)
 
 
 def __slim(s: dict) -> dict:
@@ -125,6 +175,47 @@ def station_readings(station_id: str, limit: int = Query(200, le=2000),
             "severity": sc.severity_band if sc else None,
         })
     return out
+
+
+@app.get("/stations/{station_id}/corrected")
+def station_corrected(station_id: str, limit: int = Query(200, le=2000),
+                      db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The station's series with modelled replacements for the readings its own
+    verdict says are wrong -- the spec's optional "corrected data estimation".
+
+    The raw observation is always returned alongside, and is never overwritten in
+    storage. Only readings whose verdict implicates the SENSOR are substituted; a
+    reading attributed to genuine weather is passed through untouched, because
+    correcting it would erase the observation the network exists to capture.
+    """
+    if station_id not in config.STATIONS:
+        raise HTTPException(404, f"unknown station {station_id}")
+    rows = db.scalars(
+        select(Reading).where(Reading.station_id == station_id)
+        .order_by(Reading.timestamp.desc()).limit(limit)).all()
+    if not rows:
+        return {"station_id": station_id, "series": [], "substituted": 0}
+    window = (rows[-1].timestamp, rows[0].timestamp)
+    fixes = {(a.parameter, a.timestamp): a for a in db.scalars(
+        select(Alert).where(Alert.station_id == station_id,
+                            Alert.corrected_value.is_not(None),
+                            Alert.timestamp >= window[0],
+                            Alert.timestamp <= window[1])).all()}
+    series, n = [], 0
+    for r in reversed(rows):
+        rec = {"timestamp": r.timestamp.isoformat()}
+        for prm in config.PARAMS:
+            raw = getattr(r, prm)
+            fix = fixes.get((prm, r.timestamp))
+            rec[prm] = raw
+            if fix is not None:
+                rec[f"{prm}_corrected"] = fix.corrected_value
+                rec[f"{prm}_correction_method"] = fix.correction_method
+                n += 1
+        series.append(rec)
+    return {"station_id": station_id, "series": series, "substituted": n,
+            "policy": "advisory only; raw observations are never overwritten, and "
+                      "readings attributed to genuine weather are not substituted"}
 
 
 # --- alerts -----------------------------------------------------------------
@@ -173,13 +264,17 @@ def export_alerts(severity: str | None = None, station: str | None = None,
     cols = ["alert_id", "timestamp", "station_id", "station_name", "severity",
             "alert_type", "parameter", "observed_value", "expected_range", "change",
             "anomaly_score", "confidence", "likely_cause", "recommended_action",
-            "status", "training_signal", "evidence"]
+            "status", "training_signal", "corrected_value", "correction_method",
+            "top_channel", "top_channel_share", "evidence"]
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     for a in rows:
         d = a.to_dict()
         d["station_name"] = config.STATIONS[a.station_id][0]
         d["evidence"] = " | ".join(d.get("evidence") or [])
+        top = (d.get("contributions") or [{}])[0]
+        d["top_channel"] = top.get("channel")
+        d["top_channel_share"] = top.get("share")
         w.writerow(d)
     buf.seek(0)
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
@@ -254,6 +349,41 @@ def override(alert_id: int, body: OverrideRequest,
 
 
 # --- simulator (demo control) ----------------------------------------------
+@app.post("/ingest")
+async def ingest(body: IngestBatch) -> dict[str, Any]:
+    """Accept readings from real stations (SOURCE=ingest).
+
+    The readings go through the identical path a replayed tick takes -- fault
+    injector, validation, scoring, RCA, alerting, WebSocket -- so hardware and
+    demo exercise one implementation rather than two.
+
+    The node's own `edge_score` is stored as context and never substituted for
+    the server's: on-device triage decides when to spend radio power, not
+    whether an alert is warranted. A node whose sensor has failed is in no
+    position to grade itself.
+    """
+    if not body.readings:
+        raise HTTPException(400, "no readings supplied")
+    unknown = sorted({r.station_id for r in body.readings} - set(config.STATIONS))
+    if unknown:
+        raise HTTPException(404, f"unknown station(s): {', '.join(unknown)}")
+
+    now = datetime.now(timezone.utc)
+    batch = []
+    for r in body.readings:
+        d = r.model_dump()
+        d.pop("edge_score", None)
+        d.pop("edge_reason", None)
+        d["timestamp"] = r.timestamp or now
+        batch.append(d)
+    payload = await pipeline.ingest(batch)
+    return {"accepted": len(batch), "tick": payload["tick"],
+            "stations": [{"station_id": s["station_id"], "severity": s["severity"],
+                          "final_score": s["final_score"],
+                          "likely_cause": s["likely_cause"]}
+                         for s in payload["stations"]]}
+
+
 @app.post("/simulator/inject")
 def inject(body: InjectRequest) -> dict[str, Any]:
     if body.kind != "regional-event" and not body.station_id:

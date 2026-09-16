@@ -50,7 +50,10 @@ from . import config
 
 # Percentiles that define the score curve, matching the notebook's KNOT_Q.
 KNOT_Q = [50.0, 95.0, 99.0, 99.5]
-CACHE_NAME = "calibration.json"
+# Keyed by mode: the two configurations score a different set of parameters and
+# therefore have genuinely different station-level distributions. Sharing one
+# cache file would make every boot rebuild after a mode switch.
+CACHE_NAME = "calibration-core3.json" if config.CORE_ONLY else "calibration.json"
 
 
 def _fingerprint(csv: Path) -> str:
@@ -58,7 +61,8 @@ def _fingerprint(csv: Path) -> str:
     st = csv.stat()
     key = (f"{csv.name}:{st.st_size}:{int(st.st_mtime)}"
            f":{config.ROLLING_WINDOW}:{config.MIN_HISTORY}"
-           f":{sorted(config.MODELED)}:{config.REPLAY_START}:v3")
+           f":{sorted(config.MODELED)}:{config.REPLAY_START}"
+           f":{config.NEIGHBOUR_TRUST_MAX}:v4")
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
@@ -125,6 +129,37 @@ def build(models: dict[str, Any], csv_path: Path, days: int = 150,
 
     dev = {p: {s: deviation(p, s) for s in config.STATIONS} for p in config.MODELED}
 
+    # Cross-sensor for every station BEFORE anything spatial, mirroring
+    # engine.score_tick. The engine drops a neighbour from the spatial reference
+    # while that neighbour's own sensors disagree with each other, so a
+    # calibration that averaged every neighbour unconditionally would be
+    # describing a statistic the engine never produces -- the same train/serve
+    # skew that the replay cleaning and the rolling-window length were fixed for.
+    cross_score: dict[tuple[str, str], Any] = {}
+    cross_pred: dict[tuple[str, str], Any] = {}
+    for s in config.STATIONS:
+        for p in config.MODELED:
+            entry = models.get("cross", {}).get((s, p))
+            if entry is None:
+                continue
+            model, ck = entry
+            cols = models["cross_cols"][p]
+            X = pd.concat([pd.DataFrame({q: piv[q][s] for q in config.PARAMS}), tf],
+                          axis=1)[cols]
+            ok = X.notna().all(1).to_numpy()
+            C = np.zeros(len(ts))
+            if ok.any():
+                pred = model.predict(X[ok])
+                resid = piv[p][s].to_numpy()[ok] - pred
+                C[ok] = [sg.score_from_knots(v, ck, True) for v in resid]
+            cross_score[(s, p)] = C
+            cross_pred[(s, p)] = ok
+
+    # Per timestep, which stations are too internally inconsistent to be used as
+    # a spatial reference for this parameter.
+    untrusted = {k: np.minimum(v, 1.0) > config.NEIGHBOUR_TRUST_MAX
+                 for k, v in cross_score.items()}
+
     param_knots: dict[str, list[float]] = {}
     mag_samples: list[float] = []
 
@@ -150,33 +185,27 @@ def build(models: dict[str, Any], csv_path: Path, days: int = 150,
             T = np.array([sg.score_from_knots(v, tk, True) if np.isfinite(v) else 0.0
                           for v in z.to_numpy()]) if tk else np.zeros(len(ts))
 
-            # -- spatial
-            nb = config.NEIGHBORS[s]
+            # -- spatial, against trustworthy neighbours only
+            nb = [n for n in config.NEIGHBORS[s] if dev[p][n] is not None]
             sk = models["spatial"].get((s, p))
             if isolated or not nb or not sk:
                 S = np.full(len(ts), 0.5)
             else:
-                cols = [dev[p][n] for n in nb if dev[p][n] is not None]
-                if not cols:
-                    S = np.full(len(ts), 0.5)
-                else:
-                    r = (d - pd.concat(cols, axis=1).mean(axis=1)).to_numpy()
-                    S = np.array([sg.score_from_knots(v, sk, True) if np.isfinite(v)
-                                  else 0.5 for v in r])
+                D = np.column_stack([dev[p][n].to_numpy() for n in nb])
+                # A neighbour counts this timestep only if its own sensors agree.
+                M = np.column_stack([~untrusted.get((n, p), np.zeros(len(ts), bool))
+                                     for n in nb]) & np.isfinite(D)
+                k = M.sum(axis=1)
+                ref = np.divide(np.where(M, D, 0.0).sum(axis=1), np.maximum(k, 1),
+                                dtype=float)
+                r = d.to_numpy() - ref
+                S = np.array([sg.score_from_knots(v, sk, True) if np.isfinite(v)
+                              else 0.5 for v in r])
+                # No usable neighbour -> the engine falls back to the neutral 0.5.
+                S[k == 0] = 0.5
 
-            # -- cross-sensor
-            entry = models.get("cross", {}).get((s, p))
-            C = np.zeros(len(ts))
-            if entry is not None:
-                model, ck = entry
-                cols = models["cross_cols"][p]
-                X = pd.concat([pd.DataFrame({q: piv[q][s] for q in config.PARAMS}), tf],
-                              axis=1)[cols]
-                ok = X.notna().all(1).to_numpy()
-                if ok.any():
-                    pred = model.predict(X[ok])
-                    resid = piv[p][s].to_numpy()[ok] - pred
-                    C[ok] = [sg.score_from_knots(v, ck, True) for v in resid]
+            # -- cross-sensor (computed above, shared with the vetting)
+            C = cross_score.get((s, p), np.zeros(len(ts)))
 
             F = np.array([sg.fuse(a, b, c, isolated, clamp_result=False)
                           for a, b, c in zip(T, S, C)])

@@ -59,11 +59,47 @@ class Pipeline:
     async def _run(self) -> None:
         while self.running:
             try:
-                await self.tick()
+                # With SOURCE=ingest there is no tape to advance: real stations
+                # push their own readings and set their own cadence. The loop
+                # still runs so the writer and the WebSocket stay live.
+                if config.SOURCE.lower() != "ingest":
+                    await self.tick()
             except Exception:                    # noqa: BLE001
                 # One bad tick must not kill the demo. Log and keep going.
                 traceback.print_exc()
             await asyncio.sleep(config.TICK_SECONDS)
+
+    async def ingest(self, readings: list[dict[str, Any]]) -> dict[str, Any]:
+        """Score and store a batch of readings pushed in from real hardware.
+
+        The same path a replayed tick takes -- injector, scoring, RCA, alerting,
+        broadcast -- so a field deployment and the demo exercise one code path
+        rather than two. The injector stays in the chain deliberately: the
+        Simulator page must still be able to break a real station's feed on
+        demand without the detector being told.
+        """
+        out, dropped = [], []
+        for r in readings:
+            got = self.injector.apply(r)
+            if got is None:
+                dropped.append(r["station_id"])       # comm-failure / missing
+            else:
+                out.append(got)
+
+        scored = self.engine.score_tick(out) if out else []
+        tick_ts = next((r.get("timestamp") for r in readings if r.get("timestamp")),
+                       datetime.now(timezone.utc))
+        for sid in dropped:
+            scored.append(self._comm_failure(sid, tick_ts))
+
+        self.tick_count += 1
+        self.last_tick = scored
+        payload = {"type": "tick", "tick": self.tick_count,
+                   "timestamp": _ts(scored), "stations": [_slim(s) for s in scored],
+                   "alerts": [], "faults": self.injector.active()}
+        await manager.broadcast(payload)
+        self._queue.put_nowait(scored)
+        return payload
 
     # -- one tick ------------------------------------------------------------
     async def tick(self) -> dict[str, Any]:
@@ -160,6 +196,19 @@ class Pipeline:
             return out
 
     def _comm_failure(self, station_id: str, ts: datetime | None = None) -> dict[str, Any]:
+        # The station sent nothing, so there is a hole in the archive at a known
+        # timestamp. Its neighbours did report, and they are the best evidence
+        # available for what should have been there.
+        correction = self.engine.impute(station_id, "temp", ts)
+        evidence = [f"no reading received from {config.STATIONS[station_id][0]} "
+                    f"within the expected interval",
+                    "station stopped transmitting; sensor health unknown"]
+        if correction:
+            band = (f" +/-{correction['uncertainty']:.1f}{correction['unit']}"
+                    if correction.get("uncertainty") else "")
+            evidence.append(f"estimated temp for the missing slot "
+                            f"{correction['value']:.1f}{correction['unit']}{band} "
+                            f"({correction['method']}: {correction['basis']})")
         return {
             "station_id": station_id, "timestamp": ts or datetime.now(timezone.utc),
             "reading": {"station_id": station_id}, "problems": ["all:no-data"],
@@ -170,9 +219,12 @@ class Pipeline:
             "warming_up": False,
             "flatline": False,
             "expected": None,
-            "evidence": [f"no reading received from {config.STATIONS[station_id][0]} "
-                         f"within the expected interval",
-                         "station stopped transmitting; sensor health unknown"],
+            # Every channel is pinned for a station that sent nothing, so there
+            # is no attribution to make -- reporting weights over pinned values
+            # would dress up a structural verdict as a measured one.
+            "contributions": [],
+            "correction": correction,
+            "evidence": evidence,
         }
 
     # -- dashboard actions ---------------------------------------------------
@@ -218,6 +270,11 @@ def _slim(s: dict[str, Any]) -> dict[str, Any]:
         "temporal_score": s["temporal_score"], "spatial_score": s["spatial_score"],
         "cross_sensor_score": s["cross_sensor_score"],
         "evidence": s.get("evidence", []),
+        # Exact per-channel attribution and the modelled replacement value. Both
+        # are small and already computed; sending them with the tick means the
+        # dashboard can explain a verdict without a second round trip.
+        "contributions": s.get("contributions", []),
+        "correction": s.get("correction"),
         "reading": {p: r.get(p) for p in config.PARAMS},
     }
 

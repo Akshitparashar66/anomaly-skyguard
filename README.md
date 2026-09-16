@@ -24,9 +24,11 @@ Built for **Smart India Hackathon 2026** (Problem ID: SIH26073). SkyGuard is a r
   - [Frontend Setup](#frontend-setup)
 - [Environment Variables](#environment-variables)
 - [API Reference](#api-reference)
+- [Examples](#examples)
 - [Data Sources](#data-sources)
 - [Frontend Pages](#frontend-pages)
 - [Database & Security](#database--security)
+- [Documentation](#documentation)
 - [License](#license)
 
 ---
@@ -45,6 +47,11 @@ Built for **Smart India Hackathon 2026** (Problem ID: SIH26073). SkyGuard is a r
 | 8 | **Historical Trend & Pattern Analysis** | Per-station sensor trends with contextual anomaly overlays |
 | 9 | **Email Notifications** | Optional SMTP alerts for High/Critical severity, throttled per open alert |
 | 10 | **Auto-Resolution** | Alerts self-close after 5 consecutive sub-threshold readings (hysteresis) |
+| 11 | **Corrected Value Estimation** | Modelled replacement for readings whose verdict blames the sensor — never for genuine weather, and never overwriting the raw observation |
+| 12 | **Predictive Maintenance** | Health *trajectory* projected to a service threshold, so a dispatch queue can be planned before failure |
+| 13 | **Exact Shapley Attribution** | Per-channel contribution of every score, in closed form — SHAP's guarantees without the sampling |
+| 14 | **Three-Parameter Mode** | `CORE_ONLY=1` scores temperature, humidity and pressure only, per the problem statement's "using only" wording |
+| 15 | **ESP32 Edge Tier** | On-device triage cuts radio events 74% with every injected fault still reaching the server |
 
 ---
 
@@ -335,9 +342,34 @@ The frontend starts at `http://localhost:5173` and connects to the backend at `l
 | `POST` | `/alerts/{id}/override` | Override an alert with a reason |
 | `POST` | `/simulator/inject` | Inject a fault scenario (spike, drift, stuck, corruption, comm-failure, missing, regional-event) |
 | `POST` | `/simulator/reset` | Reset all active fault injections |
+| `GET` | `/stations/{id}/corrected` | Series with modelled replacements for readings blamed on the sensor (raw values always returned alongside) |
+| `GET` | `/maintenance` | Predicted degradation and maintenance requirement per station, ordered by urgency |
+| `GET` | `/alerts/{id}/override-options` | Type-aware override vocabulary for this alert's shape |
+| `POST` | `/ingest` | Accept readings pushed from real hardware (`SOURCE=ingest`) |
+| `GET` | `/health` | Scoring state, **calibration trustworthiness**, and which parameters are being scored |
 | `WS` | `/live` | Real-time WebSocket feed (readings, scores, alerts) |
 
+`GET /health` is worth checking first: it reports whether the severity bands are
+calibrated. Uncalibrated, the engine compares a worst-of-four statistic against
+cutoffs measured for a single channel and over-reports roughly fivefold — so it
+says whether to trust the badges at all.
+
 Full interactive API docs available at `/docs` (Swagger UI) when the backend is running.
+
+---
+
+## Examples
+
+Runnable, with no server or database required for the first two:
+
+```bash
+python examples/01_score_a_reading.py                 # sensor fault vs genuine weather
+python examples/02_detect_from_csv.py --inject drift  # offline detection over any CSV
+python examples/03_live_api.py                        # the full operator loop, live
+python edge/measure_duty_cycle.py                     # edge energy + safety, measured
+```
+
+See [`examples/README.md`](examples/README.md).
 
 ---
 
@@ -396,6 +428,18 @@ Filterable alert log table with CSV export, Acknowledge and Override controls wi
 - No `DELETE` policy exists — overrides never delete records
 - Column-level `GRANT` prevents operators from rewriting `anomaly_score` or `likely_cause`
 - The free Supabase tier **pauses after ~1 week idle** — open the Supabase dashboard before any demo
+
+---
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [`docs/USE_CASES.md`](docs/USE_CASES.md) | Nine operational use cases with measured evidence, coverage against the problem statement, and limitations stated plainly |
+| [`docs/EDGE_ESP32.md`](docs/EDGE_ESP32.md) | Building the ESP32 edge node step by step — parts, wiring, flashing, and what can be demonstrated without hardware |
+| [`CLAUDE.md`](CLAUDE.md) | Design decisions and the measurements behind them |
+| [`backend/README.md`](backend/README.md) | Service operation, run modes, verification results, known gaps |
+| [`examples/README.md`](examples/README.md) | The runnable examples |
 
 ---
 
