@@ -60,7 +60,7 @@ CREATE POLICY operators_read_alerts ON public.alerts
 -- ---------------------------------------------------------------------------
 -- 4. An operator may triage an alert -- and nothing more
 -- ---------------------------------------------------------------------------
--- CLAUDE.md: "Override ... never deletes the record -- status becomes
+-- DESIGN_NOTES.md: "Override ... never deletes the record -- status becomes
 -- Overridden". Enforce that at the database rather than trusting the UI.
 --
 -- Column-level GRANT is the right tool here: an RLS policy can gate WHICH ROWS

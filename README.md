@@ -240,7 +240,7 @@ Skyguard/
 │   ├── train_skyguard.ipynb   # Colab notebook: data fetch → train → export
 │   └── train_skyguard.py      # Script equivalent of the notebook
 ├── docs/
-├── claude.md                  # Internal project context document
+├── DESIGN_NOTES.md            # Design rationale and measurements
 └── .gitignore
 ```
 
@@ -437,7 +437,7 @@ Filterable alert log table with CSV export, Acknowledge and Override controls wi
 |---|---|
 | [`docs/USE_CASES.md`](docs/USE_CASES.md) | Nine operational use cases with measured evidence, coverage against the problem statement, and limitations stated plainly |
 | [`docs/EDGE_ESP32.md`](docs/EDGE_ESP32.md) | Building the ESP32 edge node step by step — parts, wiring, flashing, and what can be demonstrated without hardware |
-| [`CLAUDE.md`](CLAUDE.md) | Design decisions and the measurements behind them |
+| [`DESIGN_NOTES.md`](DESIGN_NOTES.md) | Design decisions and the measurements behind them |
 | [`backend/README.md`](backend/README.md) | Service operation, run modes, verification results, known gaps |
 | [`examples/README.md`](examples/README.md) | The runnable examples |
 

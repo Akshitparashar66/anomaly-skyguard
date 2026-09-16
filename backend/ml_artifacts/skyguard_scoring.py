@@ -91,7 +91,7 @@ def is_flatline(primary, others, eps=1e-9, min_len=4):
     constant series has zero variance, so |x - rolling_mean| / rolling_std sits
     at ~0 however wrong the frozen value is. Measured on real ERA5 data, the
     score-based rules alone caught only 62% of injected stuck faults. It has to
-    be caught structurally, on the raw readings, which is why CLAUDE.md lists
+    be caught structurally, on the raw readings, which is why DESIGN_NOTES.md lists
     rule 4 apart from the three score-based rules.
 
     primary : the last `min_len` raw readings of the parameter under test. Only
@@ -135,7 +135,7 @@ def is_flatline(primary, others, eps=1e-9, min_len=4):
 
 
 def classify(t, s, c, final, isolated=False, flatline=False, magnitude=None):
-    """RCA rules 1-4 from CLAUDE.md. Rules 5-6 (comm-failure, corruption) stay in
+    """RCA rules 1-4 from DESIGN_NOTES.md. Rules 5-6 (comm-failure, corruption) stay in
     the ingestion layer -- they are answered by "did a reading arrive" and "is it
     inside the physical range", neither of which needs a score.
 
@@ -196,7 +196,7 @@ def classify(t, s, c, final, isolated=False, flatline=False, magnitude=None):
 
 
 def is_uncertain(t, s, c, isolated=False):
-    """CLAUDE.md's uncertain-state check: the signals match NEITHER known pattern.
+    """DESIGN_NOTES.md's uncertain-state check: the signals match NEITHER known pattern.
 
     Note this is deliberately not a spread test. Wide spread between the three
     scores is the *signature* of both canonical patterns -- a genuine regional

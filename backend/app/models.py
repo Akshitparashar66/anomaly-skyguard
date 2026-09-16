@@ -1,4 +1,4 @@
-"""SQLAlchemy tables, matching the data model in CLAUDE.md."""
+"""SQLAlchemy tables, matching the data model in DESIGN_NOTES.md."""
 from __future__ import annotations
 
 from datetime import datetime, timezone

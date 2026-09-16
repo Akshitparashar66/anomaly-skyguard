@@ -34,7 +34,7 @@ class AlertService:
         self._last_ts: dict[str, datetime] = {}
         # (timestamp, health) per station, for the degradation trend fit.
         self._health_hist: dict[str, deque] = {}
-        # Trailing final_score per station -- CLAUDE.md's "average over the last
+        # Trailing final_score per station -- DESIGN_NOTES.md's "average over the last
         # 24h" term of the health composite.
         self._score_hist: dict[str, deque] = {}
         # Stations whose health has been anchored to a real measurement.
@@ -196,7 +196,7 @@ class AlertService:
         reads as though the whole network is faulty. Measured before this: 31
         open alerts across all 8 stations while all 8 were scoring Normal.
 
-        CLAUDE.md's health section already assumes this state exists -- "recovers
+        DESIGN_NOTES.md's health section already assumes this state exists -- "recovers
         gradually after acknowledgment/resolution".
         """
         clear_keys: list[tuple[str, str]] = []
@@ -239,7 +239,7 @@ class AlertService:
         Two ways to fail, and for a long time only the first was counted:
 
         * not valid  -- outside the sensor's physical range, or absent entirely.
-        * not on schedule -- CLAUDE.md's definition is per expected reading, so
+        * not on schedule -- DESIGN_NOTES.md's definition is per expected reading, so
           a station reporting once every three hours on an hourly schedule has
           delivered one reading where three were due. Counting only what arrived
           scored it a perfect 100%, which is precisely backwards: an
@@ -296,7 +296,7 @@ class AlertService:
                 # the same reason: they measure the pipeline, not the weather.
                 continue
             quality_gap = 100.0 - self.data_quality(sc["station_id"])
-            # CLAUDE.md defines this term as the AVERAGE final_score over the
+            # DESIGN_NOTES.md defines this term as the AVERAGE final_score over the
             # last 24h, and using the instantaneous score instead was a real
             # defect, not an approximation: it made the anomaly term jitter with
             # every reading, so the trailing average that the degradation
@@ -316,7 +316,7 @@ class AlertService:
             sid = sc["station_id"]
             if len(buf) < config.ROLLING_WINDOW:
                 # "New stations with <1 window of history default to 100"
-                # (CLAUDE.md). Hold there and record nothing: a health value
+                # (DESIGN_NOTES.md). Hold there and record nothing: a health value
                 # derived from three readings is not a measurement, and feeding
                 # it to the trend fit is worse than having no trend at all.
                 continue
@@ -350,7 +350,7 @@ class AlertService:
     def _forecast_degradation(self, st: Station, ts: datetime | None) -> None:
         """Project the health trajectory forward to the service threshold.
 
-        CLAUDE.md's health score is a LEVEL: it says how a station is behaving
+        DESIGN_NOTES.md's health score is a LEVEL: it says how a station is behaving
         now. The spec separately asks the system to *predict* degradation and
         maintenance requirement, which is a question about the trajectory. A
         sensor that has fallen from 100 to 82 over two days and one that has sat

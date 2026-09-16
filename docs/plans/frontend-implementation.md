@@ -1,6 +1,6 @@
 # SkyGuard Frontend Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> Steps use checkbox (`- [ ]`) syntax so progress can be tracked in place.
 
 **Goal:** Build the three consolidated SkyGuard pages — Dashboard, Simulator, Reports — against the FastAPI backend that is already running and verified.
 
@@ -8,7 +8,7 @@
 
 **Tech Stack:** React 18, TypeScript, Vite 5, Tailwind 3.4, React Leaflet 4, Recharts 2, Vitest + React Testing Library.
 
-**Spec:** `claude.md` (repo root) — sections "Frontend pages", "Style guardrails", "Operator actions", "Confidence-Aware Alert Prioritization", "Data model", "API".
+**Spec:** `DESIGN_NOTES.md` (repo root) — sections "Frontend pages", "Style guardrails", "Operator actions", "Confidence-Aware Alert Prioritization", "Data model", "API".
 
 ---
 
@@ -2170,7 +2170,7 @@ Expected: PASS — 3 new tests (29 total)
 
 - [ ] **Step 5: Verify the type-aware Override against the live backend**
 
-This is the check that CLAUDE.md's Override taxonomy is honoured end to end.
+This is the check that DESIGN_NOTES.md's Override taxonomy is honoured end to end.
 
 1. Inject a **spike** on Kolkata via the Simulator page, wait for the alert.
 2. On Reports, click **Override** on that row → the options must be
@@ -2208,5 +2208,5 @@ Run this end to end before showing anyone. Each line maps to a spec claim.
 ## Deferred, with reasons
 
 - **Email notification UI** — the backend sends mail when `SMTP_HOST` is set; there is nothing for the frontend to render.
-- **`data_quality` on-schedule half** — backend gap already recorded in `claude.md`. The Dashboard shows the number it gets; it will read 100% until the backend tracks lateness.
-- **Isolation Forest score display** — CLAUDE.md scopes it as a secondary signal only; it is not on the WebSocket payload.
+- **`data_quality` on-schedule half** — backend gap already recorded in `DESIGN_NOTES.md`. The Dashboard shows the number it gets; it will read 100% until the backend tracks lateness.
+- **Isolation Forest score display** — DESIGN_NOTES.md scopes it as a secondary signal only; it is not on the WebSocket payload.

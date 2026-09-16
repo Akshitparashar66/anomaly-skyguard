@@ -352,7 +352,7 @@ class DetectionEngine:
                        flat: bool, isolated: bool) -> str:
         """The SHAPE of the anomaly, which is a different question from its cause.
 
-        CLAUDE.md keeps `alert_type` and `likely_cause` as separate fields, and
+        DESIGN_NOTES.md keeps `alert_type` and `likely_cause` as separate fields, and
         the operator Override vocabulary keys off the shape, not the verdict.
         The detector has no foreknowledge of any injection, so this is inferred
         from the scores and the station's recent trajectory.
@@ -522,7 +522,7 @@ class DetectionEngine:
             # which nothing short of that same drift could ever reach Critical
             # again.
             #
-            # CLAUDE.md argues the window is long enough that one faulty station
+            # DESIGN_NOTES.md argues the window is long enough that one faulty station
             # is capped at 1/8 of the sample. True for the median; not true for
             # the upper knots, which live in the top 1% of the sample and so sit
             # entirely inside that station's contribution.
@@ -677,7 +677,7 @@ class DetectionEngine:
             # it needs its own calibration -- comparing a max-of-four against
             # cutoffs measured for one channel is the multiple-comparisons
             # error, and it is what made 24.5% of clean readings flag as
-            # Suspicious or worse. Calibrated here, a band means what CLAUDE.md
+            # Suspicious or worse. Calibrated here, a band means what DESIGN_NOTES.md
             # says it means: 0.40 = 5% of clean readings, 0.70 = 1%.
             raw_magnitude = max(pp_head.values())
             # Clamped unconditionally. _calibrate is the identity when no

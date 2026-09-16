@@ -421,7 +421,7 @@ grants, and then:
 Column-level GRANT is used for the operator triage rule because an RLS policy
 gates which ROWS are writable, not which COLUMNS — a row-only rule would still
 let an operator rewrite anomaly_score or likely_cause and launder the evidence.
-The absence of a DELETE policy is what enforces CLAUDE.md's "Override never
+The absence of a DELETE policy is what enforces DESIGN_NOTES.md's "Override never
 deletes the record".
 FastAPI connects as `postgres`, which OWNS the tables and is therefore exempt
 from their policies (FORCE ROW LEVEL SECURITY is deliberately not set), so the

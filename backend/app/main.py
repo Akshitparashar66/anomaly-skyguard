@@ -1,4 +1,4 @@
-"""FastAPI surface. Endpoint set matches the API block in CLAUDE.md."""
+"""FastAPI surface. Endpoint set matches the API block in DESIGN_NOTES.md."""
 from __future__ import annotations
 
 import csv
@@ -313,7 +313,7 @@ def _reason_set(alert: Alert) -> str:
 
 
 def _normalise(reason: str) -> str:
-    """Accept a plain hyphen for the en-dash in CLAUDE.md's reason strings."""
+    """Accept a plain hyphen for the en-dash in DESIGN_NOTES.md's reason strings."""
     return reason.replace("–", "-").strip()
 
 
