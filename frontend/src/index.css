@@ -4,8 +4,37 @@
 @tailwind utilities;
 
 html, body, #root { height: 100%; }
-body { @apply bg-slate-50 text-navy-800 font-sans antialiased; }
+body { @apply bg-background text-slate-800 font-sans antialiased; }
 
 /* Leaflet paints its own attribution bar; tone it to the palette. */
-.leaflet-container { @apply bg-navy-700; }
+.leaflet-container { @apply bg-slate-200; }
 .leaflet-control-attribution { @apply text-[10px] text-slate-500 bg-slate-50/90; }
+
+/* Map Dot Animations */
+@keyframes pulse-opacity {
+  0% { fill-opacity: 0.9; stroke-opacity: 1; }
+  50% { fill-opacity: 0.4; stroke-opacity: 0.4; }
+  100% { fill-opacity: 0.9; stroke-opacity: 1; }
+}
+
+@keyframes pulse-critical {
+  0% { fill-opacity: 0.9; stroke-opacity: 1; stroke-width: 2px; }
+  50% { fill-opacity: 0.3; stroke-opacity: 0.5; stroke-width: 6px; }
+  100% { fill-opacity: 0.9; stroke-opacity: 1; stroke-width: 2px; }
+}
+
+.map-dot { transition: all 0.3s ease; outline: none; }
+.map-dot:hover { filter: brightness(1.2); cursor: pointer; }
+
+.map-dot-suspicious { animation: pulse-opacity 2s infinite ease-in-out; }
+.map-dot-high { animation: pulse-critical 1.5s infinite ease-in-out; }
+.map-dot-critical { animation: pulse-critical 1s infinite ease-in-out; }
+
+/* Restyle Leaflet Tooltip */
+.leaflet-tooltip.custom-tooltip {
+  @apply bg-surface text-slate-800 border border-slate-100 shadow-soft rounded-xl p-3;
+  opacity: 1 !important;
+}
+.leaflet-tooltip.custom-tooltip::before {
+  @apply border-t-surface;
+}
