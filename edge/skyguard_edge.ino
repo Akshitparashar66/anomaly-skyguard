@@ -1,6 +1,22 @@
 /*
- * SkyGuard edge node -- ESP32 + BME280
- * ====================================
+ * SkyGuard edge node -- ESP32 + BMP280 + DHT11
+ * =============================================
+ *
+ * Two cheaper sensors standing in for one BME280: the BMP280 measures
+ * temperature and pressure (it is the same chip family as the BME280, just
+ * without the humidity element), and the DHT11 measures humidity. Together
+ * they cover exactly the three parameters this project scores -- which chip
+ * produced a number does not matter anywhere past this file; the server scores
+ * "temp", "humidity", "pressure" by name, not by sensor part number.
+ *
+ * Honest trade-off, so it is not a surprise later: the DHT11 is a coarse
+ * sensor. It reports humidity as whole numbers only (no decimals) and is
+ * accurate to roughly +-5%, against the BME280's fractional, +-3% humidity
+ * reading. A run of identical humidity readings during a dry, unchanging hour
+ * is expected from a DHT11 and is NOT the same thing as a frozen sensor --
+ * the on-device flatline rule may occasionally flag it anyway, since it was
+ * tuned assuming BME280-grade resolution. That is a known characteristic of
+ * this cheaper part, not a wiring or code fault.
  *
  * Runs the part of the SkyGuard detector that needs only the station's OWN
  * history, and uses the result to decide whether spending radio power is
@@ -41,8 +57,19 @@
  *
  * BUILD
  *   Board    : ESP32 Dev Module (Boards Manager -> "esp32" by Espressif)
- *   Libraries: Adafruit BME280, Adafruit Unified Sensor, ArduinoJson
+ *   Libraries: Adafruit BMP280, Adafruit Unified Sensor, DHT sensor library,
+ *              ArduinoJson, Adafruit SSD1306, Adafruit GFX Library
  *   Header   : python edge/export_edge_model.py --station DEL
+ *
+ * DISPLAY + BUZZER (optional, on-node feedback only)
+ *   Neither one talks to the server or changes what gets scored or sent --
+ *   they exist purely so a person standing next to the node can see it is
+ *   alive without opening a laptop. The OLED shares the same two wires
+ *   (SCL/SDA) the BMP280 already uses; I2C is a shared bus, so a second
+ *   device just answers to its own address on the same two pins. The buzzer
+ *   is a single digital pin the node drives HIGH for a beep and LOW for
+ *   silence -- no PWM, no tone library, an "active" buzzer module does the
+ *   oscillation itself.
  *
  * See docs/EDGE_ESP32.md for the full step-by-step.
  */
@@ -51,7 +78,10 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Wire.h>
-#include <Adafruit_BME280.h>
+#include <Adafruit_BMP280.h>
+#include <DHT.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include <ArduinoJson.h>
 #include <time.h>
 #include <math.h>
@@ -62,6 +92,23 @@
 static const char *WIFI_SSID = "YOUR_WIFI_SSID";
 static const char *WIFI_PASS = "YOUR_WIFI_PASSWORD";
 static const char *INGEST_URL = "http://192.168.1.50:8000/ingest";
+
+// DHT11: one digital data pin, plus its own VCC/GND. Not I2C -- it does not
+// share the SCL/SDA pins the way the BMP280 and the OLED do.
+static const int DHT_PIN = 4;
+#define DHT_TYPE DHT11
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// OLED: 0.96" SSD1306, 128x64, I2C. Shares GPIO21/22 with the BMP280 --
+// nothing extra to wire for signal, just its own VCC/GND.
+static const int SCREEN_WIDTH  = 128;
+static const int SCREEN_HEIGHT = 64;
+static const uint8_t OLED_ADDR = 0x3C;      // the other common address is 0x3D
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+static bool hasDisplay = false;             // set once in setup(); guards every draw call
+
+// Active buzzer module (3-pin: VCC, GND, I/O). HIGH = on, LOW = off.
+static const int BUZZER_PIN = 25;
 
 // Seconds between measurements. 3600 matches the hourly cadence the calibration
 // was measured on; shorten it only if you re-fit the model at the new rate,
@@ -87,7 +134,7 @@ RTC_DATA_ATTR static uint8_t runLength[SG_N_PARAMS];
 RTC_DATA_ATTR static uint8_t sinceTx = 255;     // force a heartbeat on first boot
 RTC_DATA_ATTR static bool    seeded  = false;
 
-Adafruit_BME280 bme;
+Adafruit_BMP280 bmp;
 
 // ------------------------------------------------------------- the scoring --
 
@@ -129,9 +176,39 @@ static void pushHistory(int p, float deseasoned) {
 // --------------------------------------------------------------- lifecycle --
 
 static void sleepNow() {
+  if (hasDisplay) display.ssd1306_command(SSD1306_DISPLAYOFF);  // a lit OLED draws current all through sleep otherwise
   esp_sleep_enable_timer_wakeup((uint64_t)SAMPLE_INTERVAL_S * 1000000ULL);
   Serial.flush();
   esp_deep_sleep_start();          // does not return
+}
+
+// Beeps `times` times, `ms` on and `ms` off. Blocking -- fine here, the node
+// has nothing else to do until it sleeps again.
+static void beep(int times, int ms) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(ms);
+    digitalWrite(BUZZER_PIN, LOW);
+    if (i < times - 1) delay(ms);
+  }
+}
+
+// Shows the reading and this wake's decision. Deep sleep is a hard stop --
+// nothing after esp_deep_sleep_start() runs -- so the caller must leave the
+// screen up long enough for a person to actually read it before sleeping.
+static void showOnDisplay(float t, float h, float p, float score,
+                          bool heartbeat, bool interesting) {
+  if (!hasDisplay) return;
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.printf("%s\n", SG_STATION_ID);
+  display.printf("T:%.1fC H:%.0f%%\n", t, h);
+  display.printf("P:%.1fhPa\n", p);
+  display.printf("score:%.2f\n", score);
+  display.println(interesting ? "ALERT -- sending" : (heartbeat ? "heartbeat" : "quiet"));
+  display.display();
 }
 
 static bool connectWiFi(uint32_t timeoutMs = 15000) {
@@ -177,25 +254,40 @@ void setup() {
   Serial.begin(115200);
   delay(50);
 
-  if (!bme.begin(0x76) && !bme.begin(0x77)) {
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // Absent or not: the node runs exactly as before either way. This is
+  // on-node convenience, never something the detector or the server depends
+  // on, so a missing/broken screen is a message printed once, not a halt.
+  hasDisplay = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  if (!hasDisplay) Serial.println("OLED not found -- continuing without it");
+
+  if (!bmp.begin(0x76) && !bmp.begin(0x77)) {
     // No sensor at all. Say so once and sleep: a node that cannot measure has
     // nothing to contribute, and hammering the radio about it wastes the
     // battery that a technician will need it to still have on arrival.
-    Serial.println("BME280 not found");
+    Serial.println("BMP280 not found");
     sleepNow();
   }
   // Weather-station preset: heavy oversampling, no IIR filtering, forced mode.
-  bme.setSampling(Adafruit_BME280::MODE_FORCED,
-                  Adafruit_BME280::SAMPLING_X1,    // temperature
-                  Adafruit_BME280::SAMPLING_X1,    // pressure
-                  Adafruit_BME280::SAMPLING_X1,    // humidity
-                  Adafruit_BME280::FILTER_OFF);
-  bme.takeForcedMeasurement();
+  bmp.setSampling(Adafruit_BMP280::MODE_FORCED,
+                  Adafruit_BMP280::SAMPLING_X1,    // temperature
+                  Adafruit_BMP280::SAMPLING_X1,    // pressure
+                  Adafruit_BMP280::FILTER_OFF);
+
+  dht.begin();
+  // The DHT11 will not answer for roughly the first second after power-up --
+  // and the board just woke from deep sleep, so this is every single wake.
+  // Reading before that returns NaN, which RCA rule 6 would then report as
+  // "missing" on every cycle. One short wait avoids a permanent false alarm
+  // instead of masking it downstream.
+  delay(1200);
 
   float v[SG_N_PARAMS];
-  v[0] = bme.readTemperature();            // C
-  v[1] = bme.readHumidity();               // %
-  v[2] = bme.readPressure() / 100.0f;      // Pa -> hPa
+  v[0] = bmp.readTemperature();            // C
+  v[1] = dht.readHumidity();               // %
+  v[2] = bmp.readPressure() / 100.0f;      // Pa -> hPa
 
   if (!seeded) {
     for (int p = 0; p < SG_N_PARAMS; p++) { lastValue[p] = NAN; runLength[p] = 0; }
@@ -266,6 +358,13 @@ void setup() {
                 interesting ? why.c_str() : "(quiet) ",
                 heartbeat ? "[heartbeat]" : "[holding]");
 
+  showOnDisplay(v[0], v[1], v[2], score, heartbeat, interesting);
+  // Something looks wrong: 3 short beeps. Just the routine heartbeat: 1. A
+  // quiet, unremarkable reading: no sound at all -- that is the point of the
+  // triage, and a buzzer that beeped every wake would defeat it.
+  if (interesting) beep(3, 120);
+  else if (heartbeat) beep(1, 80);
+
   if (interesting || heartbeat) {
     if (transmit(v[0], v[1], v[2], score, interesting ? why : String("heartbeat"))) {
       sinceTx = 0;
@@ -273,6 +372,10 @@ void setup() {
     // A failed send leaves sinceTx high, so the next wake retries rather than
     // waiting out another full heartbeat.
   }
+
+  // The screen just drawn is otherwise invisible -- deep sleep is instant and
+  // total. This is the only reason a person has to actually see the reading.
+  if (hasDisplay) delay(2500);
 
   sleepNow();
 }
