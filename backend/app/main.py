@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import (BackgroundTasks, Depends, FastAPI, HTTPException, Query,
+                     WebSocket, WebSocketDisconnect)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -283,8 +284,34 @@ def export_alerts(severity: str | None = None, station: str | None = None,
         headers={"Content-Disposition": f'attachment; filename="skyguard-alerts-{stamp}.csv"'})
 
 
+def _push_alert(bg: BackgroundTasks, a: Alert) -> None:
+    """Republish an alert the operator just acted on.
+
+    The dashboard's live panel is fed ONLY by the socket, and it shows the rows
+    whose status is still "open". Its client-side merge already treats a repeat
+    alert_id as an update rather than a duplicate, so one push is enough to make
+    an acknowledged row leave the panel.
+
+    Nothing else republishes after an operator acts. Auto-resolution rides along
+    on the tick broadcast because persist_tick folds cleared alerts into the same
+    list; acknowledge and override just commit and return. Without this the panel
+    keeps serving a stale "open" copy until the page is reloaded, which reads as
+    the button having done nothing.
+
+    Sent as a background task deliberately: the DB work above runs in the
+    threadpool, and awaiting a fan-out to a half-open socket on the event loop
+    would stall the pipeline's own tick (see ws.py).
+    """
+    d = a.to_dict()
+    d["station_name"] = config.STATIONS[a.station_id][0]
+    bg.add_task(manager.broadcast,
+                {"type": "alerts", "alerts": [d],
+                 "faults": pipeline.injector.active()})
+
+
 @app.post("/alerts/{alert_id}/acknowledge")
-def acknowledge(alert_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+def acknowledge(alert_id: int, bg: BackgroundTasks,
+                db: Session = Depends(get_db)) -> dict[str, Any]:
     a = db.get(Alert, alert_id)
     if a is None:
         raise HTTPException(404, "alert not found")
@@ -292,6 +319,7 @@ def acknowledge(alert_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
     if a.status == "open":
         a.status = "acknowledged"
     db.commit()
+    _push_alert(bg, a)
     return a.to_dict()
 
 
@@ -328,7 +356,7 @@ def override_options(alert_id: int, db: Session = Depends(get_db)) -> dict[str, 
 
 
 @app.post("/alerts/{alert_id}/override")
-def override(alert_id: int, body: OverrideRequest,
+def override(alert_id: int, body: OverrideRequest, bg: BackgroundTasks,
              db: Session = Depends(get_db)) -> dict[str, Any]:
     a = db.get(Alert, alert_id)
     if a is None:
@@ -345,6 +373,7 @@ def override(alert_id: int, body: OverrideRequest,
     if match == "Confirmed sensor fault":
         pipeline.alerts.penalise_confirmed_fault(db, a.station_id)
     db.commit()
+    _push_alert(bg, a)
     return a.to_dict()
 
 
