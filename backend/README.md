@@ -22,9 +22,10 @@ Two things must be in place or the service runs degraded:
 | `skyguard_artifacts.zip` contents | `backend/ml_artifacts/` | scoring disabled, every verdict is `SCORING DISABLED` |
 | `skyguard_raw.csv` from Colab | `backend/app/data/` | falls back to the procedural simulator |
 
-`models.joblib` is 20 MB and deliberately **not** committed — retraining would add
-another 20 MB to git history every time. Share the zip directly, or regenerate
-from the notebook.
+`models.joblib` itself is not committed at 20 MB uncompressed; it ships inside
+`ml/skyguard_artifacts.zip` (7.7 MB) instead, which is the same content. Unzip
+that into `backend/ml_artifacts/` before the first run. Retraining replaces the
+zip rather than adding another 20 MB blob to git history each time.
 
 **Pin scikit-learn to the version in `manifest.json`** (currently 1.6.1). Loading
 a joblib model under a different minor version warns and can silently misbehave.

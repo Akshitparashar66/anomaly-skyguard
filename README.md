@@ -256,7 +256,19 @@ Skyguard/
 
 ### ML Artifacts
 
-Pre-trained models and baselines are committed in `backend/ml_artifacts/`. To retrain from scratch:
+The trained models ship with the repository in `ml/skyguard_artifacts.zip`
+(7.7 MB). Unzip it into `backend/ml_artifacts/` before the first run:
+
+```bash
+unzip ml/skyguard_artifacts.zip -d backend/ml_artifacts/
+```
+
+The replay dataset (`backend/app/data/skyguard_raw.csv`) is already in place,
+so nothing needs downloading. `GET /health` will report
+`calibration.bootstrapped: true` once both are present — if it reports false,
+the severity bands are not yet meaningful.
+
+To retrain from scratch instead:
 
 ```bash
 # Option 1: Run the Colab notebook
