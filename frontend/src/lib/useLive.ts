@@ -1,5 +1,5 @@
 import { useEffect, useReducer, useRef, useState } from 'react'
-import { api } from './api'
+import { api, BACKEND } from './api'
 import type { AlertRow, LiveState, WsMessage } from './types'
 
 const MAX_ALERTS = 200
@@ -52,8 +52,12 @@ export function useLive() {
     let keepalive: ReturnType<typeof setInterval>
 
     const connect = () => {
-      const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-      const ws = new WebSocket(`${proto}://${location.host}/live`)
+      // Same split as api.ts: same-origin (proxied) in dev, BACKEND's own
+      // origin -- with http(s) swapped for ws(s) -- once it is set at deploy.
+      const wsOrigin = BACKEND
+        ? BACKEND.replace(/^http/, 'ws')
+        : `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`
+      const ws = new WebSocket(`${wsOrigin}/live`)
       wsRef.current = ws
 
       ws.onopen = () => {

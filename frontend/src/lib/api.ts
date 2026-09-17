@@ -1,6 +1,15 @@
 import type { AlertRow, Fault, ReadingRow, StationRow } from './types'
 
-const BASE = '/api'
+// In development, Vite's dev-server proxy forwards '/api' to the local
+// backend and strips the prefix before forwarding (see vite.config.ts), so a
+// relative path works with zero configuration. A deployed build (Vercel, or
+// any static host) has no such proxy, so VITE_BACKEND_URL -- set at build
+// time in the hosting dashboard, not committed -- points straight at the real
+// backend: e.g. https://skyguard-backend.onrender.com, no trailing slash and
+// no /api suffix, since the FastAPI app does not mount its routes under /api.
+export const BACKEND = (import.meta.env.VITE_BACKEND_URL as string | undefined)
+  ?.replace(/\/$/, '')
+const BASE = BACKEND ?? '/api'
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
