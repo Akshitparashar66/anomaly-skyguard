@@ -63,7 +63,9 @@ export default function Simulator() {
           <label className="text-[11px] text-slate-500">Parameter</label>
           <select value={param} onChange={(e) => setParam(e.target.value)}
             className="rounded border border-slate-200 px-2 py-1 text-xs">
-            {['temp', 'humidity', 'pressure', 'wind_speed'].map((p) =>
+            {/* Only the scored parameters: a fault injected into anything
+                else could never raise an alert. */}
+            {['temp', 'humidity', 'pressure'].map((p) =>
               <option key={p} value={p}>{p}</option>)}
           </select>
         </div>

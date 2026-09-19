@@ -6,7 +6,6 @@ import type { Params, ReadingRow } from '../lib/types'
 
 const LABEL: Record<Params, string> = {
   temp: 'Temperature (C)', humidity: 'Humidity (%)', pressure: 'Pressure (hPa)',
-  wind_speed: 'Wind speed (km/h)', wind_dir: 'Wind direction (deg)',
   rainfall: 'Rainfall (mm)',
 }
 

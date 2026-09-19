@@ -16,7 +16,10 @@ function beep(ctx: AudioContext, freq: number, ms: number, delay: number) {
   osc.frequency.value = freq
   // Ramp rather than switch, or the speaker clicks audibly.
   gain.gain.setValueAtTime(0.0001, ctx.currentTime + delay)
-  gain.gain.exponentialRampToValueAtTime(0.15, ctx.currentTime + delay + 0.01)
+  // A single sine at 0.15 was inaudible over a room, which makes the whole
+  // toggle pointless. 0.6 leaves headroom against the destination's 1.0 ceiling,
+  // so the tone stays clean rather than clipping into a rasp.
+  gain.gain.exponentialRampToValueAtTime(0.6, ctx.currentTime + delay + 0.01)
   gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + delay + ms / 1000)
   osc.connect(gain).connect(ctx.destination)
   osc.start(ctx.currentTime + delay)

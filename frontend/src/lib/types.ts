@@ -1,6 +1,8 @@
 import type { Severity } from './theme'
 
-export type Params = 'temp' | 'humidity' | 'pressure' | 'wind_speed' | 'wind_dir' | 'rainfall'
+/** Everything a reading carries. The first three are the only ones scored --
+ *  SIH26073's "using only" set -- and the only ones the dashboard charts. */
+export type Params = 'temp' | 'humidity' | 'pressure' | 'rainfall'
 
 export type AlertType =
   | 'Spike' | 'Drift' | 'Stuck' | 'Corruption' | 'Comm-failure' | 'Regional-event'
@@ -73,8 +75,6 @@ export interface ReadingRow {
   temp: number | null
   humidity: number | null
   pressure: number | null
-  wind_speed: number | null
-  wind_dir: number | null
   rainfall: number | null
   final_score: number | null
   severity: Severity | null

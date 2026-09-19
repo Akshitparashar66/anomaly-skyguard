@@ -4,7 +4,16 @@ import type { Params, ReadingRow, StationLive } from '../lib/types'
 import ExplainsPanel from './ExplainsPanel'
 import TrendChart from './TrendChart'
 
-const PARAMS: Params[] = ['temp', 'humidity', 'pressure', 'wind_speed']
+// The three SIH26073 names -- the only parameters the backend scores. Rainfall
+// is stored but never scored, so a toggle for it would chart a series no alert
+// can come from.
+const PARAMS: Params[] = ['temp', 'humidity', 'pressure']
+
+// Unit per parameter, matching backend config.UNITS. A bare "27.4" next to
+// "1009.2" tells the operator nothing about which is which.
+const UNITS: Partial<Record<Params, string>> = {
+  temp: '°C', humidity: '%', pressure: ' hPa',
+}
 
 export default function StationDetail({ station }: { station: StationLive | null }) {
   const [readings, setReadings] = useState<ReadingRow[]>([])
@@ -50,7 +59,7 @@ export default function StationDetail({ station }: { station: StationLive | null
             <button key={p} onClick={() => setParam(p)}
               className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition-all
                 ${param === p ? 'bg-accent-500 text-white shadow-md'
-                              : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
               {p.replace('_', ' ')}
             </button>
           ))}
@@ -67,7 +76,7 @@ export default function StationDetail({ station }: { station: StationLive | null
                 {label}
               </div>
               <div className="text-lg font-bold tabular-nums text-slate-800">
-                {v == null ? '--' : v.toFixed(1)}
+                {v == null ? '--' : `${v.toFixed(1)}${UNITS[param] ?? ''}`}
               </div>
             </div>
           ))}

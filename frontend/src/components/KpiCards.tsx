@@ -5,13 +5,27 @@ import type { AlertRow, StationLive } from '../lib/types'
  *  say so rather than showing a wall of amber nobody can act on. The backend
  *  flags this per station and suppresses alerts while it lasts. */
 
-function Card({ label, value, hint }:
-  { label: string; value: string; hint?: string }) {
+const TICK_EXPLAINER =
+  'A tick is one synchronised snapshot of the whole network: all 8 stations at ' +
+  'the same instant, scored together. The spatial channel compares a station ' +
+  'against what its neighbours read at that same instant, so readings have to ' +
+  'arrive aligned in time rather than station by station -- which is why every ' +
+  'temporal, spatial and cross-sensor number on this dashboard moves at once, ' +
+  'once per tick.'
+
+function Card({ label, value, hint, tooltip }:
+  { label: string; value: string; hint?: string; tooltip?: string }) {
   return (
     <div className="rounded-3xl bg-surface p-6 shadow-soft transition-transform hover:-translate-y-1 hover:shadow-lg">
       <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">{label}</div>
       <div className="mt-3 text-3xl font-bold tabular-nums text-slate-800">{value}</div>
-      {hint && <div className="mt-2 text-[11px] font-medium text-slate-500">{hint}</div>}
+      {hint && (
+        <div title={tooltip}
+             className={`mt-2 text-[11px] font-medium text-slate-500
+                         ${tooltip ? 'cursor-help underline decoration-dotted underline-offset-2' : ''}`}>
+          {hint}
+        </div>
+      )}
     </div>
   )
 }
@@ -30,7 +44,8 @@ export default function KpiCards({ stations, alerts, tick, connected }: {
     <div className="grid grid-cols-2 gap-6 xl:grid-cols-4">
       <Card label="Stations reporting"
             value={`${stations.length} / 8`}
-            hint={connected ? `tick ${tick}` : 'disconnected'} />
+            hint={connected ? `tick ${tick}` : 'disconnected'}
+            tooltip={connected ? TICK_EXPLAINER : undefined} />
       <Card label="Open alerts" value={String(open.length)}
             hint={warming ? 'warming up - baseline still filling'
                           : `${critical.length} high or critical`} />

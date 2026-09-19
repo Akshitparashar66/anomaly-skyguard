@@ -21,8 +21,14 @@ describe('ExplainsPanel', () => {
     expect(screen.getByText('Spatial (vs neighbours)')).toBeInTheDocument()
     expect(screen.getByText('Cross-sensor (physical consistency)')).toBeInTheDocument()
     // temporal and cross-sensor are both 1.0 in this fixture; spatial is 0.5.
-    expect(screen.getAllByText('1.00')).toHaveLength(2)
-    expect(screen.getByText('0.50')).toBeInTheDocument()
+    expect(screen.getAllByText('100%')).toHaveLength(2)
+    expect(screen.getByText('50%')).toBeInTheDocument()
+  })
+
+  it('closes with a single verdict line naming the cause and the confidence', () => {
+    render(<ExplainsPanel station={s()} />)
+    expect(screen.getByText(/Verdict: Sensor malfunction at 58% confidence/))
+      .toBeInTheDocument()
   })
 
   it('renders the verdict in readable case', () => {
