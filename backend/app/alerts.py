@@ -21,11 +21,6 @@ NOTIFY_SEVERITIES = {"High", "Critical"}
 NON_FAULT_CAUSES = {"POTENTIAL GENUINE METEOROLOGICAL EVENT", "NORMAL",
                     "SUSPICIOUS - MONITOR"}
 
-# Consecutive readings a parameter must sit below the alert threshold before its
-# open alert closes itself. Hysteresis: closing on the first clean reading makes
-# alerts flap on and off around the boundary, which is worse than leaving them.
-CLEAR_READINGS = 5
-
 
 class AlertService:
     def __init__(self) -> None:
@@ -190,8 +185,8 @@ class AlertService:
     def _resolve_cleared(self, db: Session, scored: list[dict[str, Any]]) -> list[Alert]:
         """Close alerts whose condition has gone away.
 
-        Without this an alert is immortal: it opens when a score crosses 0.40
-        and only ever escalates, so on a live feed with a few percent false-alarm
+        Without this an alert is immortal: it opens when a score crosses
+        ALERT_THRESHOLD and only ever escalates, so on a live feed with a few percent false-alarm
         rate every station accumulates permanently-open alerts and the dashboard
         reads as though the whole network is faulty. Measured before this: 31
         open alerts across all 8 stations while all 8 were scoring Normal.
@@ -203,16 +198,23 @@ class AlertService:
         for sc in scored:
             for param, score in (sc.get("per_param") or {}).items():
                 key = (sc["station_id"], param)
-                if score < config.ALERT_THRESHOLD and not sc.get("flatline"):
+                # Closing is gated on ALERT_CLEAR_THRESHOLD, not on the score
+                # that opened the alert. Sharing one boundary means an alert
+                # closes the moment it stops being actionable and reopens on the
+                # next noisy reading, which is the flapping the operator sees as
+                # rows blinking in and out. The gap between the two is the
+                # hysteresis band: raised at High, held until it is back inside
+                # the ordinary 5%-of-clean-readings spread.
+                if score < config.ALERT_CLEAR_THRESHOLD and not sc.get("flatline"):
                     n = self._clean.get(key, 0) + 1
                     # Fire on the transition only. Appending while the counter
                     # merely SITS above the threshold ran a full alert-table
                     # query every tick -- against a database ~650ms away, that
                     # backed the write queue up until the whole app stopped
                     # answering. The counter is pinned so it cannot re-trigger.
-                    if n == CLEAR_READINGS:
+                    if n == config.CLEAR_READINGS:
                         clear_keys.append(key)
-                    self._clean[key] = min(n, CLEAR_READINGS)
+                    self._clean[key] = min(n, config.CLEAR_READINGS)
                 else:
                     self._clean[key] = 0
 

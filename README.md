@@ -50,7 +50,7 @@ Built for **Smart India Hackathon 2026** (Problem ID: SIH26073). SkyGuard is a r
 | 11 | **Corrected Value Estimation** | Modelled replacement for readings whose verdict blames the sensor — never for genuine weather, and never overwriting the raw observation |
 | 12 | **Predictive Maintenance** | Health *trajectory* projected to a service threshold, so a dispatch queue can be planned before failure |
 | 13 | **Exact Shapley Attribution** | Per-channel contribution of every score, in closed form — SHAP's guarantees without the sampling |
-| 14 | **Three-Parameter Mode** | `CORE_ONLY=1` scores temperature, humidity and pressure only, per the problem statement's "using only" wording |
+| 14 | **Three Parameters, Enforced** | Temperature, humidity and pressure are the only parameters scored — per the problem statement's "using only" wording, and not a flag that can be left in the wrong position |
 | 15 | **ESP32 Edge Tier** | On-device triage cuts radio events 74% with every injected fault still reaching the server |
 
 ---
@@ -331,8 +331,12 @@ The frontend starts at `http://localhost:5173` and connects to the backend at `l
 | `SOURCE` | `replay` | Data source: `replay` (ERA5) or `simulator` (procedural) |
 | `REPLAY_CSV` | `app/data/skyguard_raw.csv` | Path to ERA5 replay data |
 | `TICK_SECONDS` | `2.0` | Interval between simulated readings |
+| `REPLAY_START` | `2024-09-01` | First archive hour to replay (blank = last 30 days) |
+| `REPLAY_DAYS` | `30` | Length of the replay window before it loops |
 | `ARTIFACTS_DIR` | `ml_artifacts` | Directory containing trained models |
-| `ALERT_THRESHOLD` | `0.40` | Score above which alerts are generated |
+| `ALERT_THRESHOLD` | `0.70` | Score at which an alert opens (High band, 1% of clean readings) |
+| `ALERT_CLEAR_THRESHOLD` | `0.40` | Score it must fall back through before closing |
+| `CLEAR_READINGS` | `15` | Consecutive clean readings before an alert auto-resolves |
 | `SMTP_HOST` | — | SMTP server for email alerts (leave blank to disable) |
 | `SMTP_PORT` | `587` | SMTP port |
 | `SMTP_USER` | — | SMTP username |
@@ -386,6 +390,12 @@ See [`examples/README.md`](examples/README.md).
 ---
 
 ## Data Sources
+
+### What a "tick" is
+
+A **tick** is one synchronised snapshot of the whole network: all 8 stations at a single instant, scored together. That is the unit of work rather than the individual reading, because the spatial channel asks "did this station's neighbours move the same way *at the same moment*" — a question that cannot be answered from readings that arrive station by station.
+
+It is also why every temporal, spatial and cross-sensor number on the dashboard changes at once rather than drifting independently: they are all re-derived from the same snapshot, once per tick. Under `replay` a tick is one archive hour, delivered every `TICK_SECONDS` (default 2s), so the dashboard advances about an hour of weather every two seconds. The replay stays inside a bounded window — `REPLAY_START` for `REPLAY_DAYS` — and loops back to the start rather than running on into the next season.
 
 SkyGuard supports two data source modes, configured via the `SOURCE` environment variable:
 

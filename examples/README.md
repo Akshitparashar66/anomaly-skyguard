@@ -25,7 +25,7 @@ python examples/03_live_api.py --station BHO --kind drift
 `02_detect_from_csv.py` accepts:
 
 ```
-station_id,timestamp,temp,humidity,pressure[,wind_speed,wind_dir,rainfall]
+station_id,timestamp,temp,humidity,pressure[,rainfall]
 ```
 
 `station_id` must be one of the eight SkyGuard stations (`DEL`, `JAI`, `CHD`,

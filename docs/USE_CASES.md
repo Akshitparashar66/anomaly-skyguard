@@ -425,17 +425,24 @@ because it was overlooked.
 
 ### "Using only temperature, pressure and humidity"
 
-The problem statement restricts the parameter set. The default build models a
-fourth parameter (wind speed) because a real AWS reports it anyway and it
-sharpens the consistency check — but the restriction is a **switch, not a
-promise**:
+The problem statement restricts the parameter set, and so does this build —
+temperature, pressure and humidity are the only parameters it carries. Wind was
+modelled during development, because a real AWS reports it anyway and a fourth
+predictor sharpens the consistency check. It was removed rather than switched
+off: a restriction enforced by a flag is only as good as the flag's current
+value, and the measured cost of dropping it was negligible (the clean
+cross-sensor residual band widens by a median 1.06x, and the flag rate is
+marginally *better*).
+
+The cross-sensor models therefore have to be the three-parameter ones:
 
 ```bash
 python ml/train_core3.py          # refit cross-sensor models on T/P/RH only
-CORE_ONLY=1 uvicorn app.main:app  # score those three and nothing else
 ```
 
-`GET /health` reports `parameters.scored` and the actual cross-sensor predictor
+Without them the engine disables scoring and says so, rather than running a
+consistency channel that silently reads 0.00. `GET /health` reports
+`parameters.stored`, `parameters.scored` and the actual cross-sensor predictor
 list, so the claim is verifiable rather than asserted.
 
 **Measured cost of compliance:** the clean cross-sensor residual band widens by a

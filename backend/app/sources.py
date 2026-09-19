@@ -30,7 +30,10 @@ class ReplaySource:
                 f"{csv_path} not found. Download skyguard_raw.csv from the Colab run "
                 f"(sections 1-2 of ml/train_skyguard.ipynb) into backend/app/data/."
             )
-        df = pd.read_csv(csv_path, parse_dates=["timestamp"])
+        # The archive still carries the wind columns it was downloaded with; they
+        # are never loaded, so nothing downstream can come to depend on them.
+        df = pd.read_csv(csv_path, parse_dates=["timestamp"],
+                         usecols=["timestamp", "station_id", *config.PARAMS])
         df = df[df.station_id.isin(config.STATIONS)]
         # Exactly the cleaning the notebook applies before fitting. Replaying
         # rows the models were never shown in this form is a train/serve skew:
@@ -51,6 +54,15 @@ class ReplaySource:
                     else self.index.max() - pd.Timedelta(days=30))
         self.cursor = int(self.index.searchsorted(start_ts))
         self.start_cursor = self.cursor
+        # The window is bounded rather than running to the end of the archive.
+        # Left open-ended it walks out of the season it started in -- one hour of
+        # weather per TICK_SECONDS means a September start is showing December
+        # inside an hour, and the temperatures on the map stop matching the
+        # stations they are labelled with. A window at least one rolling window
+        # long, so the seam is never inside the history the temporal channel
+        # needs.
+        span = max(int(config.REPLAY_DAYS * 24), config.ROLLING_WINDOW + 1)
+        self.end_cursor = min(len(self.index) - 1, self.start_cursor + span)
         # Set for one tick after the tape loops, so the pipeline can drop the
         # rolling windows instead of scoring across the seam. See tick().
         self.discontinuity = False
@@ -127,7 +139,7 @@ class ReplaySource:
     # -- iteration -----------------------------------------------------------
     def tick(self) -> list[dict[str, Any]]:
         self.discontinuity = False
-        if self.cursor >= len(self.index) - 1:
+        if self.cursor >= self.end_cursor:
             # Loop the tape; demos run long. Back to the START of the replay
             # window, NOT to index 0. Index 0 is the beginning of the archive,
             # which the models were fitted on -- replaying training rows makes
@@ -180,8 +192,7 @@ class SimulatorSource:
             mean, std = cell[param]
             return float(mean), max(float(std), 0.1)
         fallback = {"temp": (27.0, 3.0), "humidity": (60.0, 10.0),
-                    "pressure": (1008.0, 3.0), "wind_speed": (8.0, 3.0),
-                    "wind_dir": (180.0, 90.0), "rainfall": (0.0, 1.0)}
+                    "pressure": (1008.0, 3.0), "rainfall": (0.0, 1.0)}
         return fallback.get(param, (0.0, 1.0))
 
     def trigger_regional(self, cluster: str, ticks: int = 12) -> dict[str, Any]:
@@ -201,7 +212,7 @@ class SimulatorSource:
         temperature holds still. The cross-sensor channel exists precisely to
         catch that, so an independent-draw simulator makes the detector scream at
         its own output. Slopes below are the ordinary inverse relationships:
-        warmer air holds relative humidity down, pressure falls, wind picks up.
+        warmer air holds relative humidity down and pressure falls.
         """
         # cluster-shared weather anomaly, so neighbours move together and the
         # spatial channel sees the coherence it was calibrated on
@@ -224,7 +235,7 @@ class SimulatorSource:
 
             r: dict[str, Any] = {"station_id": s, "timestamp": self.now,
                                  "temp": round(temp, 2)}
-            for p, slope in (("humidity", -1.4), ("pressure", -0.25), ("wind_speed", 0.12)):
+            for p, slope in (("humidity", -1.4), ("pressure", -0.25)):
                 mean, std = self._cell(s, p)
                 val = mean + slope * dt + random.gauss(0, std * 0.12)
                 lo, hi = config.PHYS[p]
@@ -232,10 +243,6 @@ class SimulatorSource:
                 self.state[(s, p)] = val
                 r[p] = round(val, 2)
 
-            wd = self.state.get((s, "wind_dir"), random.uniform(0, 360))
-            wd = (wd + random.gauss(0, 8)) % 360
-            self.state[(s, "wind_dir")] = wd
-            r["wind_dir"] = round(wd, 1)
             r["rainfall"] = round(max(0.0, random.gauss(0, 0.4)), 2) if r["humidity"] > 88 else 0.0
             out.append(r)
 

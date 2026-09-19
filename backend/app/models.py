@@ -46,8 +46,6 @@ class Reading(Base):
     temp: Mapped[float | None] = mapped_column(Float, nullable=True)
     humidity: Mapped[float | None] = mapped_column(Float, nullable=True)
     pressure: Mapped[float | None] = mapped_column(Float, nullable=True)
-    wind_speed: Mapped[float | None] = mapped_column(Float, nullable=True)
-    wind_dir: Mapped[float | None] = mapped_column(Float, nullable=True)
     rainfall: Mapped[float | None] = mapped_column(Float, nullable=True)
     # True when the dashboard's injector touched this reading. Recorded for the
     # demo audit trail only -- the detector never sees this column.

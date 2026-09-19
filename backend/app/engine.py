@@ -37,7 +37,6 @@ class DetectionEngine:
         self.ready = False
         self.temporal_basis = "raw"
         self.calibration: dict[str, Any] = {}
-        self.core_only = False
         self._mag_knots: list[float] = []
         self._param_knots: dict[str, list[float]] = {}
         self.adapted = False
@@ -84,36 +83,39 @@ class DetectionEngine:
         self._load_calibration()
 
     def _apply_core_only(self) -> None:
-        """CORE_ONLY: score temperature, humidity and pressure and nothing else.
+        """Swap in the cross-sensor models restricted to the three core parameters.
 
-        SIH26073 specifies detection "using only" those three parameters. The
-        default bundle predicts each sensor from every other sensor including
-        wind and rainfall, which a real AWS reports anyway and which makes a
-        marginally sharper consistency check. But "only" is a claim a judge can
-        test, so the restricted configuration is a switch rather than a promise.
+        SIH26073 specifies detection "using only" temperature, pressure and
+        relative humidity, and this build carries nothing else. The base bundle's
+        cross-sensor models were fitted with wind and rainfall among their
+        predictors, so they cannot be used here at all: a reading that no longer
+        carries wind makes _cross_pred return None for every station, and the
+        consistency channel would silently read 0.00 everywhere -- the quietest
+        possible way for a third of the detector to stop working.
 
-        Only the CROSS-SENSOR models change. The temporal channel is a rolling
-        z-score of a parameter against its own history and the spatial channel
-        compares one parameter across stations -- neither ever touched wind, so
-        their knots carry over unchanged. Measured cost of the restriction: the
-        clean cross-sensor residual band widens by a median 1.06x.
+        Only the CROSS-SENSOR models are overlaid. The temporal channel is a
+        rolling z-score of a parameter against its own history and the spatial
+        channel compares one parameter across stations; neither ever touched
+        wind, so their knots carry over from the base bundle unchanged.
         """
-        if not config.CORE_ONLY:
-            return
         path = config.ARTIFACTS / "models_core3.joblib"
         if not path.exists():
-            print(f"[engine] CORE_ONLY set but {path.name} is missing. Scoring is "
-                  f"restricted to {config.MODELED}, but the cross-sensor models "
-                  f"still use wind and rainfall as predictors, so this run does "
-                  f"NOT satisfy 'only temperature, humidity, pressure'. "
-                  f"Run: python ml/train_core3.py")
+            # Refuse rather than degrade. Scoring is already disabled when the
+            # base bundle is missing; a cross-sensor channel pinned at zero would
+            # keep the dashboard looking alive while reporting a detector that is
+            # not the one this system was measured as.
+            self.ready = False
+            print(f"[engine] {path.name} is missing -- scoring disabled.\n"
+                  f"[engine] The base cross-sensor models predict from wind and "
+                  f"rainfall, which this build does not carry. Generate the "
+                  f"three-parameter overlay first:\n"
+                  f"[engine]   python ml/train_core3.py")
             return
         import joblib
         overlay = joblib.load(path)
         self.models["cross"] = overlay["cross"]
         self.models["cross_cols"] = overlay["cross_cols"]
-        self.core_only = True
-        print(f"[engine] CORE_ONLY: scoring {config.MODELED} only; cross-sensor "
+        print(f"[engine] scoring {config.MODELED} only; cross-sensor "
               f"predictors {overlay['cross_cols']['temp']}")
 
     def _load_calibration(self) -> None:

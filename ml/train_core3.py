@@ -31,10 +31,10 @@ RAW = ROOT / "backend" / "app" / "data" / "skyguard_raw.csv"
 OUT = ROOT / "backend" / "ml_artifacts" / "models_core3.joblib"
 
 STATIONS = ["DEL", "JAI", "CHD", "BOM", "PNQ", "BHO", "CCU", "MAA"]
-PARAMS = ["temp", "humidity", "pressure", "wind_speed", "wind_dir", "rainfall"]
+PARAMS = ["temp", "humidity", "pressure", "rainfall"]
 CORE = ["temp", "humidity", "pressure"]          # the three the spec names
 PHYS = {"temp": (-10, 55), "humidity": (0, 100), "pressure": (870, 1085),
-        "wind_speed": (0, 120), "wind_dir": (0, 360), "rainfall": (0, 200)}
+        "rainfall": (0, 200)}
 KNOT_Q = [50.0, 95.0, 99.0, 99.5]
 
 if not RAW.exists():
@@ -53,7 +53,10 @@ def knots_from(resid):
 
 
 t0 = time.time()
-raw = pd.read_csv(RAW, parse_dates=["timestamp"])
+# The archive still has wind columns from the original download; they are not
+# loaded. Cleaning is per column, so dropping them changes no fitted value.
+raw = pd.read_csv(RAW, parse_dates=["timestamp"],
+                  usecols=["timestamp", "station_id", *PARAMS])
 raw = raw[raw.station_id.isin(STATIONS)]
 # Identical cleaning to the main notebook. A different cleaning rule here would
 # make the two bundles incomparable, which would defeat the point of measuring

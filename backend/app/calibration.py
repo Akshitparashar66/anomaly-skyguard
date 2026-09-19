@@ -30,10 +30,10 @@ WHICH DATA
 ----------
 The same rule the notebook follows: never calibrate on rows the models trained
 on -- residual spread measured on training rows is optimistically small, which
-is what floods the dashboard in the first place. The window used is the
-held-out CAL slice, which is also the 150 days immediately preceding the replay
-start. That is deliberately what a production deployment does: recalibrate on a
-trailing window of recent clean observations. Recalibration is therefore a
+is what floods the dashboard in the first place. The window used is up to 150
+days immediately preceding the replay start, cut short if that would reach back
+past the models' own fit_end. That is deliberately what a production deployment
+does: recalibrate on a trailing window of recent clean observations. Recalibration is therefore a
 scheduled operation, not a one-off -- see `build()`'s `days` argument.
 
 Results are cached next to the artifacts and keyed by a fingerprint of the
@@ -50,10 +50,7 @@ from . import config
 
 # Percentiles that define the score curve, matching the notebook's KNOT_Q.
 KNOT_Q = [50.0, 95.0, 99.0, 99.5]
-# Keyed by mode: the two configurations score a different set of parameters and
-# therefore have genuinely different station-level distributions. Sharing one
-# cache file would make every boot rebuild after a mode switch.
-CACHE_NAME = "calibration-core3.json" if config.CORE_ONLY else "calibration.json"
+CACHE_NAME = "calibration.json"
 
 
 def _fingerprint(csv: Path) -> str:
@@ -62,7 +59,7 @@ def _fingerprint(csv: Path) -> str:
     key = (f"{csv.name}:{st.st_size}:{int(st.st_mtime)}"
            f":{config.ROLLING_WINDOW}:{config.MIN_HISTORY}"
            f":{sorted(config.MODELED)}:{config.REPLAY_START}"
-           f":{config.NEIGHBOUR_TRUST_MAX}:v4")
+           f":{config.NEIGHBOUR_TRUST_MAX}:v5")
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
@@ -79,13 +76,32 @@ def _knots(values) -> list[float]:
     return k
 
 
-def build(models: dict[str, Any], csv_path: Path, days: int = 150,
-          hold_out_days: int = 30) -> dict[str, Any]:
+def _fit_end():
+    """When the models stopped being fitted, per the artifact manifest."""
+    import pandas as pd
+    try:
+        m = json.loads((config.ARTIFACTS / "manifest.json").read_text())
+        return pd.Timestamp(m["fit_end"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def build(models: dict[str, Any], csv_path: Path, days: int = 150) -> dict[str, Any]:
     """Measure the clean distribution of the station-level decision statistic.
 
-    `hold_out_days` is the tail the replay plays back; it is excluded so the
-    system is never calibrated on the very rows it is about to be judged on.
-    `days` before that is the trailing clean window used for calibration.
+    The window is the `days` immediately preceding the replay start, bounded at
+    both ends by the two rules this module exists to honour:
+
+    * it stops where the replay begins, so the system is never calibrated on the
+      very rows it is about to be judged on;
+    * it starts no earlier than the models' own fit_end, so it is never
+      calibrated on rows they were trained on -- residual spread measured on
+      training rows is optimistically small, which is what floods the dashboard.
+
+    Anchoring to REPLAY_START rather than to the end of the archive is what makes
+    the replay window configurable at all. Both were the same date only while
+    REPLAY_START was left blank; set it, and the old arithmetic calibrated on a
+    window the replay was about to play back.
     """
     import numpy as np
     import pandas as pd
@@ -94,7 +110,8 @@ def build(models: dict[str, Any], csv_path: Path, days: int = 150,
     sys.path.insert(0, str(config.ARTIFACTS))
     import skyguard_scoring as sg               # noqa: E402
 
-    raw = pd.read_csv(csv_path, parse_dates=["timestamp"])
+    raw = pd.read_csv(csv_path, parse_dates=["timestamp"],
+                      usecols=["timestamp", "station_id", *config.PARAMS])
     # Same cleaning the notebook applies before fitting. Physically impossible
     # values are dropped rather than scored, otherwise a junk row in the archive
     # surfaces as a DATA CORRUPTION verdict that no sensor caused.
@@ -106,8 +123,12 @@ def build(models: dict[str, Any], csv_path: Path, days: int = 150,
                  .interpolate(limit=3) for p in config.PARAMS}
     ts = piv["temp"].index
 
-    end = ts.max() - pd.Timedelta(days=hold_out_days)
+    end = (pd.Timestamp(config.REPLAY_START) if config.REPLAY_START
+           else ts.max() - pd.Timedelta(days=30))
     start = end - pd.Timedelta(days=days)
+    fit_end = _fit_end()
+    if fit_end is not None:
+        start = max(start, fit_end)
     mask = (ts > start) & (ts <= end)
     if mask.sum() < 500:
         return {}

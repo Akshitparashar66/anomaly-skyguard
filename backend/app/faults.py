@@ -166,8 +166,8 @@ class FaultInjector:
 # Defaults chosen to land clearly inside a severity band rather than on a
 # boundary -- a demo injection that scores 0.41 reads as noise to a judge.
 _DEFAULT_MAGNITUDE = {
-    "spike":      {"temp": 12.0, "humidity": 35.0, "pressure": 25.0, "wind_speed": 45.0},
-    "drift":      {"temp": 0.8, "humidity": 2.5, "pressure": 1.5, "wind_speed": 2.0},
-    "stuck":      {"temp": 0.0, "humidity": 0.0, "pressure": 0.0, "wind_speed": 0.0},
-    "corruption": {"temp": 50.0, "humidity": 50.0, "pressure": 50.0, "wind_speed": 50.0},
+    "spike":      {"temp": 12.0, "humidity": 35.0, "pressure": 25.0},
+    "drift":      {"temp": 0.8, "humidity": 2.5, "pressure": 1.5},
+    "stuck":      {"temp": 0.0, "humidity": 0.0, "pressure": 0.0},
+    "corruption": {"temp": 50.0, "humidity": 50.0, "pressure": 50.0},
 }

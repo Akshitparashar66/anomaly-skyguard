@@ -12,7 +12,7 @@ from fastapi import (BackgroundTasks, Depends, FastAPI, HTTPException, Query,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
 from . import config
@@ -38,7 +38,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="SkyGuard AI", version="0.1.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
+app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"],
                    allow_headers=["*"])
 
 
@@ -59,17 +59,15 @@ class OverrideRequest(BaseModel):
 class IngestReading(BaseModel):
     """One reading pushed in from real hardware (see edge/skyguard_edge.ino).
 
-    Only the three parameters SIH26073 names are required -- that is exactly
-    what a BME280 on an ESP32 node reports. Wind and rainfall are optional and
-    simply absent on a node that has no anemometer.
+    The three parameters SIH26073 names are the whole payload -- exactly what a
+    BME280, or a BMP280 paired with a DHT11, reports on an ESP32 node. Rainfall
+    is accepted from a node that has a gauge but is stored rather than scored.
     """
     station_id: str
     timestamp: datetime | None = None
     temp: float | None = None
     humidity: float | None = None
     pressure: float | None = None
-    wind_speed: float | None = None
-    wind_dir: float | None = None
     rainfall: float | None = None
     # What the node's own on-device triage concluded. Recorded for comparison,
     # never trusted: the server re-derives every score from the raw reading, so a
@@ -100,11 +98,10 @@ def health() -> dict[str, Any]:
                 "samples": len(eng._obs),
             },
             # SIH26073 specifies detection "using only" temperature, pressure and
-            # humidity. `core_only` says whether this process is running that
-            # restricted configuration, and `scored_parameters` is the ground
-            # truth rather than a claim.
+            # humidity. `scored` and `cross_sensor_predictors` are read off the
+            # loaded models, so they are the ground truth rather than a claim.
             "parameters": {
-                "core_only": eng.core_only,
+                "stored": list(config.PARAMS),
                 "scored": list(config.MODELED),
                 "cross_sensor_predictors": (eng.models.get("cross_cols", {}) or {}).get("temp"),
             },
@@ -160,9 +157,16 @@ def station_readings(station_id: str, limit: int = Query(200, le=2000),
                      db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     if station_id not in config.STATIONS:
         raise HTTPException(404, f"unknown station {station_id}")
+    # "Most recent" means most recently OBSERVED, which is insertion order, not
+    # the largest timestamp. Under replay the timestamp is a simulated clock that
+    # jumps backwards every time the tape loops to the start of its window, so
+    # ordering by it pins the chart to whatever the end of the window read and
+    # the trace stops tracking the live feed entirely. Changing REPLAY_START
+    # makes that immediate rather than gradual: readings stored under the
+    # previous window outrank every new one.
     rows = db.scalars(
         select(Reading).where(Reading.station_id == station_id)
-        .order_by(Reading.timestamp.desc()).limit(limit)).all()
+        .order_by(Reading.reading_id.desc()).limit(limit)).all()
     scores = {s.reading_id: s for s in db.scalars(
         select(AnomalyScore).where(
             AnomalyScore.reading_id.in_([r.reading_id for r in rows]))).all()}
@@ -193,10 +197,14 @@ def station_corrected(station_id: str, limit: int = Query(200, le=2000),
         raise HTTPException(404, f"unknown station {station_id}")
     rows = db.scalars(
         select(Reading).where(Reading.station_id == station_id)
-        .order_by(Reading.timestamp.desc()).limit(limit)).all()
+        .order_by(Reading.reading_id.desc()).limit(limit)).all()
     if not rows:
         return {"station_id": station_id, "series": [], "substituted": 0}
-    window = (rows[-1].timestamp, rows[0].timestamp)
+    # Taken from the timestamps themselves rather than from the ends of the list.
+    # Insertion order is not time order once the replay loops back to the start
+    # of its window, and a reversed BETWEEN silently matches no alerts at all.
+    stamps = [r.timestamp for r in rows]
+    window = (min(stamps), max(stamps))
     fixes = {(a.parameter, a.timestamp): a for a in db.scalars(
         select(Alert).where(Alert.station_id == station_id,
                             Alert.corrected_value.is_not(None),
@@ -234,10 +242,24 @@ def _alert_rows(db: Session, severity: str | None, station_id: str | None,
             q = q.where(Alert.timestamp >= datetime.fromisoformat(since))
         except ValueError:
             raise HTTPException(400, "since must be ISO-8601")
-    rows = db.scalars(q.order_by(Alert.timestamp.desc()).limit(limit)).all()
-    # USP 9: confidence x severity, not recency. Open alerts always outrank
-    # closed ones -- a resolved Critical must not bury a live High.
-    return sorted(rows, key=lambda a: (a.status == "open", priority(a)), reverse=True)
+    # The LIMIT decides what the page can contain, so the "live first" rule has
+    # to be applied in SQL and not only in the sort below. Two things defeated it
+    # here. Ordering by Alert.timestamp is ordering by the SIMULATED clock, which
+    # jumps backwards whenever the replay loops or REPLAY_START moves -- alerts
+    # stamped under a previous window outrank every new one and fill the page.
+    # And even on a monotonic clock, a long backlog of resolved rows would push
+    # the live ones past the limit. Either way the Reports table came back
+    # entirely closed, with "closed" in place of every Acknowledge/Override
+    # button, which reads as the page being broken rather than as the query
+    # having discarded the actionable rows before Python ever saw them.
+    live = case((Alert.status.in_(("open", "acknowledged")), 1), else_=0)
+    rows = db.scalars(
+        q.order_by(live.desc(), Alert.alert_id.desc()).limit(limit)).all()
+    # USP 9: confidence x severity, not recency. Live alerts always outrank
+    # closed ones -- a resolved Critical must not bury an actionable High.
+    return sorted(rows,
+                  key=lambda a: (a.status in ("open", "acknowledged"), priority(a)),
+                  reverse=True)
 
 
 @app.get("/alerts")

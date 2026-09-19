@@ -6,12 +6,12 @@ statement's "Expected Inputs" describes -- historical AWS datasets or a captured
 stream -- and it is the quickest way to try the detector on your own data.
 
 INPUT FORMAT
-    station_id,timestamp,temp,humidity,pressure[,wind_speed,wind_dir,rainfall]
+    station_id,timestamp,temp,humidity,pressure[,rainfall]
 
     station_id must be one of the eight SkyGuard stations, because the models
     are fitted per station (each has its own climatology and its own calibrated
-    residual spread). Wind and rainfall are optional; supply them if you have
-    them, since they sharpen the cross-sensor check.
+    residual spread). Rainfall is optional and is stored rather than scored;
+    extra columns are ignored, so a file that still carries wind will load.
 
 USAGE
     python examples/02_detect_from_csv.py                      # bundled ERA5 sample
@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app import config                          # noqa: E402
 from app.engine import DetectionEngine          # noqa: E402
 
-PARAMS = ["temp", "humidity", "pressure", "wind_speed", "wind_dir", "rainfall"]
+PARAMS = list(config.PARAMS)
 
 
 def load(path, limit):

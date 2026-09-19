@@ -215,16 +215,23 @@ So SHAP's guarantees (efficiency, symmetry, dummy) are obtained exactly rather
 than estimated, cheaply enough to attach to every alert rather than to a notebook
 cell. The library is absent because it is unnecessary here, not overlooked.
 
-## Three-parameter mode (CORE_ONLY)
-SIH26073 says "using only" temperature, pressure and relative humidity. The
-default build models a fourth parameter (wind_speed) because a real AWS reports
-it anyway and it sharpens the consistency check -- but "only" is a claim a judge
-can test, so the restriction is a switch rather than a promise.
-Only the CROSS-SENSOR models change: the temporal channel is a rolling z-score of
-one parameter against its own history and the spatial channel compares one
-parameter across stations, so neither ever touched wind and their knots carry
+## Three parameters, and only three
+SIH26073 says "using only" temperature, pressure and relative humidity, and that
+is all the system carries. Wind was modelled during development -- a real AWS
+reports it anyway and a fourth predictor sharpens the consistency check -- but
+"only" is a claim a judge can test, and a claim enforced by a flag is only as
+good as the flag's current value. So wind is gone from PARAMS rather than
+switched off, which also keeps the scored set equal to the charted set: the
+dashboard plots these three, and an alert naming a parameter with no trend behind
+it is a question the operator cannot answer.
+Only the CROSS-SENSOR models were affected: the temporal channel is a rolling
+z-score of one parameter against its own history and the spatial channel compares
+one parameter across stations, so neither ever touched wind and their knots carry
 over unchanged. ml/train_core3.py refits the 24 cross-sensor models on the three
-core parameters; CORE_ONLY=1 loads that overlay and restricts MODELED.
+core parameters, and the engine now requires that overlay -- the base bundle's
+models take wind as a predictor, so against a wind-free reading they would return
+nothing and the consistency channel would sit at 0.00 while looking healthy.
+Scoring is disabled loudly instead.
 Measured cost: the clean cross-sensor residual band widens by a median 1.06x, the
 suite passes identically (15/15, 8/8 faults), and the flag rate is marginally
 BETTER (6.93% vs 7.48%). Wind and rainfall add little that time-of-year and the
@@ -284,7 +291,7 @@ fixed 5 was measurably wrong: archived humidity is quantised to whole percent an
 genuinely holds one value for five straight hours in 0.27% of real windows, which
 produced false STUCK verdicts on untouched data. Measured natural rates by run
 length — temp 0.013% at 5 and 0.002% at 6; humidity 0.272% at 5 and 0.006% at 8 —
-give FLATLINE_MIN_RUN = {temp 6, humidity 8, pressure 5, wind_speed 5}. Requiring
+give FLATLINE_MIN_RUN = {temp 6, humidity 8, pressure 5}. Requiring
 companions to move by a fraction of their own spread was tried instead and
 rejected: it removes only 43% of the natural humidity flatlines while also
 rejecting genuine freezes that happen during a calm hour. At whole-percent
@@ -336,8 +343,7 @@ Suspicious=2), not raw recency.
 
 ## Data model
 - Station: station_id, name, lat, lng, cluster_id, sensor_config, health_score
-- Reading: reading_id, station_id, timestamp, temp, humidity, pressure,
-  wind_speed, wind_dir, rainfall
+- Reading: reading_id, station_id, timestamp, temp, humidity, pressure, rainfall
 - AnomalyScore: reading_id, temporal_score, spatial_score, cross_sensor_score,
   final_score, severity_band
 - Alert: alert_id, station_id, severity, alert_type, parameter, observed_value,

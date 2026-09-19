@@ -95,7 +95,7 @@ failed**.
 | Injected faults detected with the right shape + override set | 8/8 |
 | Severity and verdict never disagree | 0 rows |
 | Regional event blamed on a sensor | 0 |
-| Three-parameter mode (`CORE_ONLY=1`) | 15/15, 8/8 |
+| Three-parameter set (temp, humidity, pressure) | 15/15, 8/8 |
 
 Fault injection, reported as the alert an operator actually sees:
 
@@ -114,7 +114,12 @@ Fault injection, reported as the alert an operator actually sees:
 | `SOURCE=replay` | accelerated real ERA5 playback (default, demo) |
 | `SOURCE=simulator` | procedural fallback if the CSV is missing |
 | `SOURCE=ingest` | real hardware pushes readings to `POST /ingest` (see `docs/EDGE_ESP32.md`) |
-| `CORE_ONLY=1` | score temperature, humidity and pressure only, per the problem statement's "using only" wording. Needs `python ml/train_core3.py` first. |
+
+The scored parameter set is not a mode. Temperature, humidity and pressure are the
+only three the system carries, which is what the problem statement's "using only"
+wording names. That requires `python ml/train_core3.py` to have been run: the base
+bundle's cross-sensor models predict from wind, which this build no longer has, so
+the engine disables scoring rather than run a consistency channel pinned at zero.
 
 ## Known gaps
 
