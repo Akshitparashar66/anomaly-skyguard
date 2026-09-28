@@ -7,7 +7,7 @@ import {
   formatFeedTime, isReporting, PARAM_LABEL, RANGE_LIMIT, SCORED, STATION_BY_ID, STATIONS, UNIT,
   type Range,
 } from '../lib/stations'
-import { causeLabel } from '../lib/theme'
+import { causeLabel, severityStyle } from '../lib/theme'
 import type { AlertRow, Params, ReadingRow, StationLive, StationRow } from '../lib/types'
 import ExplainsPanel from './ExplainsPanel'
 import SeverityBadge from './SeverityBadge'
@@ -49,22 +49,46 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
   )
 }
 
+type ReadingsStatus = 'loading' | 'error' | 'ready'
+
 /** Readings for one station and range, re-polled while mounted. Keyed so a
- *  station switch never shows the previous station's series under the new name. */
-function useReadings(stationId: string | null, range: Range) {
-  const [state, setState] = useState<{ key: string; rows: ReadingRow[] }>({ key: '', rows: [] })
+ *  station switch never shows the previous station's series under the new name.
+ *  Loading and failure are reported separately from "no data": against a
+ *  hosted backend the first answer takes seconds, or a minute from cold, and
+ *  showing "no readings" meanwhile reads as a station that never reported. */
+function useReadings(stationId: string | null, range: Range): { rows: ReadingRow[]; status: ReadingsStatus } {
+  const [state, setState] = useState<{ key: string; rows: ReadingRow[]; failed: boolean }>(
+    { key: '', rows: [], failed: false })
   const key = `${stationId}|${range}`
   useEffect(() => {
     if (!stationId) return
     let alive = true
+    const k = `${stationId}|${range}`
     const pull = () => api.readings(stationId, RANGE_LIMIT[range])
-      .then((rows) => { if (alive) setState({ key: `${stationId}|${range}`, rows }) })
-      .catch(() => { /* keep the last good chart rather than blanking it */ })
+      .then((rows) => { if (alive) setState({ key: k, rows, failed: false }) })
+      // A failed poll after a good one keeps the last good series on screen.
+      .catch(() => { if (alive) setState((s) => (s.key === k ? s : { key: k, rows: [], failed: true })) })
     pull()
     const id = setInterval(pull, 5000)
     return () => { alive = false; clearInterval(id) }
   }, [stationId, range])
-  return state.key === key ? state.rows : []
+  if (state.key !== key) return { rows: [], status: 'loading' }
+  return { rows: state.rows, status: state.failed ? 'error' : 'ready' }
+}
+
+const READINGS_MESSAGE: Record<ReadingsStatus, string> = {
+  loading: 'Loading readings... a sleeping backend can take up to a minute to wake.',
+  error: "Couldn't reach the backend. Retrying every 5 seconds.",
+  ready: 'No readings recorded yet.',
+}
+
+function ReadingsPlaceholder({ status, className = '' }: { status: ReadingsStatus; className?: string }) {
+  return (
+    <p role="status" className={`grid place-items-center px-4 text-center text-xs
+      ${status === 'error' ? 'text-red-600' : 'text-slate-500'} ${className}`}>
+      {READINGS_MESSAGE[status]}
+    </p>
+  )
 }
 
 function useStationAlerts(stationId: string | null, enabled: boolean) {
@@ -106,7 +130,7 @@ export default function StationDetail({
   const [tab, setTab] = useState<Tab>('overview')
   const [param, setParam] = useState<Params>('temp')
   const [range, setRange] = useState<Range>('24H')
-  const readings = useReadings(stationId, range)
+  const { rows: readings, status: readingsStatus } = useReadings(stationId, range)
   const history = useStationAlerts(stationId, tab === 'history')
 
   const meta = stationId ? STATION_BY_ID[stationId] : undefined
@@ -219,7 +243,11 @@ export default function StationDetail({
                   options={RANGES.map((r) => [r, r])} />
               </div>
               <div className="mt-1">
-                <TrendChart readings={readings} parameter={param} range={range} />
+                {readings.length ? (
+                  <TrendChart readings={readings} parameter={param} range={range} />
+                ) : (
+                  <ReadingsPlaceholder status={readingsStatus} className="h-[120px]" />
+                )}
               </div>
             </div>
 
@@ -236,34 +264,43 @@ export default function StationDetail({
         {tab === 'telemetry' && (
           <div>
             <div className="mb-3 flex items-center justify-between gap-2">
-              <p className="text-xs text-slate-500">{readings.length} readings, newest first. Times are feed time.</p>
+              <p className="text-xs text-slate-500">
+                {readings.length ? `${readings.length} readings, newest first. Times are feed time.` : ' '}
+              </p>
               <Segmented label="Time range" value={range} onChange={setRange} options={RANGES.map((r) => [r, r])} />
             </div>
             <div className="overflow-x-auto rounded-lg border border-slate-200">
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
                   <tr>
-                    {['Time', 'Temp °C', 'Humidity %', 'Pressure hPa', 'Rain mm', 'Score', 'Band'].map((h) => (
-                      <th key={h} className="whitespace-nowrap px-3 py-2 font-medium"
-                          title={h === 'Rain mm' ? 'Stored, never scored' : undefined}>{h}</th>
+                    {([['Time (IST)'], ['°C'], ['RH %'], ['hPa'], ['Rain mm', 'Stored, never scored'],
+                       ['Score', 'Fused anomaly score; the dot is its severity band']] as const).map(([h, tip]) => (
+                      <th key={h} title={tip} className="whitespace-nowrap px-2.5 py-2 font-medium">{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {[...readings].reverse().map((r) => (
                     <tr key={r.reading_id} className="tabular-nums">
-                      <td className="whitespace-nowrap px-3 py-1.5 text-slate-600">{formatFeedTime(r.timestamp)}</td>
-                      <td className="px-3 py-1.5">{r.temp?.toFixed(1) ?? '--'}</td>
-                      <td className="px-3 py-1.5">{r.humidity?.toFixed(1) ?? '--'}</td>
-                      <td className="px-3 py-1.5">{r.pressure?.toFixed(1) ?? '--'}</td>
-                      <td className="px-3 py-1.5 text-slate-500">{r.rainfall?.toFixed(1) ?? '--'}</td>
-                      <td className="px-3 py-1.5">{r.final_score?.toFixed(2) ?? '--'}</td>
-                      <td className="px-3 py-1.5">{r.severity ? <SeverityBadge severity={r.severity} /> : '--'}</td>
+                      <td className="whitespace-nowrap px-2.5 py-1.5 text-slate-600">
+                        {formatFeedTime(r.timestamp).replace(' IST', '')}
+                      </td>
+                      <td className="px-2.5 py-1.5">{r.temp?.toFixed(1) ?? '--'}</td>
+                      <td className="px-2.5 py-1.5">{r.humidity?.toFixed(1) ?? '--'}</td>
+                      <td className="px-2.5 py-1.5">{r.pressure?.toFixed(1) ?? '--'}</td>
+                      <td className="px-2.5 py-1.5 text-slate-500">{r.rainfall?.toFixed(1) ?? '--'}</td>
+                      <td className="whitespace-nowrap px-2.5 py-1.5" title={r.severity ?? undefined}>
+                        {r.severity && (
+                          <span className="mr-1.5 inline-block h-2 w-2 rounded-full"
+                                style={{ background: severityStyle(r.severity).hex }} />
+                        )}
+                        {r.final_score?.toFixed(2) ?? '--'}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-              {readings.length === 0 && <p className="py-6 text-center text-xs text-slate-500">No readings recorded yet.</p>}
+              {readings.length === 0 && <ReadingsPlaceholder status={readingsStatus} className="py-6" />}
             </div>
           </div>
         )}
@@ -282,7 +319,11 @@ export default function StationDetail({
                 <Segmented label="Time range" value={range} onChange={setRange} options={RANGES.map((r) => [r, r])} />
               </div>
               <p className="mb-1 text-[11px] text-slate-500">Dashed lines: Suspicious at 0.40, High at 0.70.</p>
-              <ScoreChart readings={readings} range={range} />
+              {readings.length ? (
+                <ScoreChart readings={readings} range={range} />
+              ) : (
+                <ReadingsPlaceholder status={readingsStatus} className="h-36" />
+              )}
             </div>
 
             {row && (
