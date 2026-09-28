@@ -14,7 +14,7 @@ export default {
         // New accent colors
         accent: { 50: '#eff6ff', 100: '#dbeafe', 500: '#3b82f6', 600: '#2563eb' },
         surface: '#ffffff',
-        background: '#f8fafc',
+        background: '#f5f7fb',
       },
       fontFamily: { sans: ['Inter', 'Segoe UI', 'system-ui', 'sans-serif'] },
       boxShadow: {

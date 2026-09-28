@@ -1,75 +1,80 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import AlertPanel from '../components/AlertPanel'
-import HealthBadge from '../components/HealthBadge'
 import KpiCards from '../components/KpiCards'
 import StationDetail from '../components/StationDetail'
 import StationMap from '../components/StationMap'
-import { api } from '../lib/api'
-import { useAlertSound } from '../lib/useAlertSound'
-import { useLive } from '../lib/useLive'
-import type { StationRow } from '../lib/types'
+import { isLive } from '../lib/evidence'
+import { sortByPriority } from '../lib/priority'
+import { useSkyguard } from '../lib/skyguard'
+import { STATION_BY_ID, STATIONS } from '../lib/stations'
+import { MAP_LEGEND } from '../lib/theme'
+
+const PANEL = 'flex min-h-0 flex-col rounded-xl border border-slate-200 bg-white p-4'
 
 export default function Dashboard() {
-  const live = useLive()
-  const [selected, setSelected] = useState<string | null>(null)
-  const [rows, setRows] = useState<StationRow[]>([])
-  const [sound, setSound] = useState(false)
+  const { live, prevStations, rows, openedAt } = useSkyguard()
+  const [params, setParams] = useSearchParams()
+  const param = params.get('station')
+  const selected = param && STATION_BY_ID[param] ? param : null
 
-  useAlertSound(live.alerts, sound)
+  const select = (id: string) => setParams({ station: id })
 
-  // health_score and data_quality are persisted, not carried on the socket.
+  // Open on something worth looking at: the top-priority alert's station, or
+  // the first station when nothing is wrong. Replaced, not pushed, so Back
+  // leaves the dashboard instead of undoing a selection nobody made.
   useEffect(() => {
-    const pull = () => api.stations().then(setRows).catch(() => {})
-    pull()
-    const id = setInterval(pull, 10_000)
-    return () => clearInterval(id)
-  }, [])
+    if (selected || live.stations.length === 0) return
+    const top = sortByPriority(live.alerts.filter(isLive))[0]
+    setParams({ station: top?.station_id ?? STATIONS[0].id }, { replace: true })
+  }, [selected, live.stations.length, live.alerts, setParams])
 
   const health = useMemo(
-    () => Object.fromEntries(rows.map((r) => [r.station_id, r.health_score])),
-    [rows])
+    () => Object.fromEntries(rows.map((r) => [r.station_id, r.health_score])), [rows])
 
-  const station = live.stations.find((s) => s.station_id === selected) ?? null
-  const selectedRow = rows.find((r) => r.station_id === selected)
+  const station = live.stations.find((s) => s.station_id === selected)
+  const prev = prevStations?.find((s) => s.station_id === selected)
+  const row = rows.find((r) => r.station_id === selected)
 
   return (
-    <div className="space-y-6">
-      <KpiCards stations={live.stations} alerts={live.alerts}
-                tick={live.tick} connected={live.connected} />
+    <div className="space-y-4">
+      <KpiCards live={live} openedAt={openedAt} />
 
-      <div className="flex items-center gap-4 px-2">
-        <span className={`inline-flex items-center gap-2 text-xs font-medium
-          ${live.connected ? 'text-healthy-600' : 'text-danger-600'}`}>
-          <span className={`h-2 w-2 rounded-full shadow-sm
-            ${live.connected ? 'bg-healthy-600' : 'bg-danger-600'}`} />
-          {live.connected ? 'Live' : 'Reconnecting'}
-        </span>
-        <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-500 hover:text-slate-700 transition-colors">
-          <input type="checkbox" checked={sound}
-                 onChange={(e) => setSound(e.target.checked)}
-                 className="accent-accent-500 h-3.5 w-3.5 rounded" />
-          Alert sound
-        </label>
-        {selectedRow && (
-          <div className="ml-auto flex items-center gap-3 text-xs font-medium text-slate-500">
-            <HealthBadge score={selectedRow.health_score} />
-            <span>Data quality {selectedRow.data_quality.toFixed(0)}%</span>
+      <div className="grid gap-4 lg:grid-cols-2 xl:h-[calc(100vh-16rem)] xl:min-h-[620px]
+                      xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1.4fr)]">
+        <section className={`${PANEL} h-[560px] xl:h-auto`}>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <h2 className="text-[19px] font-bold text-slate-900">Live Station Map</h2>
+            <ul className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+              {MAP_LEGEND.map(([label, hex]) => (
+                <li key={label} className="flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 rounded-full" style={{ background: hex }} />
+                  {label}
+                </li>
+              ))}
+            </ul>
           </div>
-        )}
-      </div>
+          <div className="min-h-0 flex-1">
+            <StationMap stations={live.stations} health={health} selected={selected} onSelect={select} />
+          </div>
+        </section>
 
-      <div className="grid gap-6 xl:grid-cols-[1fr_22rem_24rem] lg:grid-cols-[1fr_18rem_20rem]">
-        <div className="h-[36rem] rounded-3xl bg-surface p-4 shadow-soft">
-          <StationMap stations={live.stations} health={health}
-                      selected={selected} onSelect={setSelected} />
-        </div>
-        <div className="h-[36rem] overflow-hidden rounded-3xl bg-surface p-6 shadow-soft flex flex-col">
-          <AlertPanel alerts={live.alerts} selected={selected}
-                      onSelect={setSelected} />
-        </div>
-        <div className="h-[36rem] overflow-auto rounded-3xl bg-surface p-6 shadow-soft">
-          <StationDetail station={station} />
-        </div>
+        <section className={`${PANEL} h-[560px] xl:h-auto`}>
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-[19px] font-bold text-slate-900">Live Alerts</h2>
+            <Link to="/reports" className="text-[13px] font-medium text-blue-600 hover:text-blue-700">
+              View All
+            </Link>
+          </div>
+          <div className="min-h-0 flex-1">
+            <AlertPanel alerts={live.alerts} selected={selected} onSelect={select} now={live.timestamp} />
+          </div>
+        </section>
+
+        <section className={`${PANEL} min-h-[560px] lg:col-span-2 xl:col-span-1 xl:h-auto`}>
+          <StationDetail stationId={selected} station={station} prev={prev} row={row}
+            alerts={live.alerts} feedTime={live.timestamp} connected={live.connected} onSelect={select} />
+        </section>
       </div>
     </div>
   )

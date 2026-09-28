@@ -11,6 +11,8 @@ node_modules
 dist
 dist-ssr
 *.local
+# Left behind when the dev server is killed while reloading its config
+vite.config.*.timestamp-*
 
 # Editor directories and files
 .vscode/*

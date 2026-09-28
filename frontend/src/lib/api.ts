@@ -1,4 +1,4 @@
-import type { AlertRow, Fault, ReadingRow, StationRow } from './types'
+import type { AlertRow, Fault, HealthInfo, ReadingRow, StationRow } from './types'
 
 // In development, Vite's dev-server proxy forwards '/api' to the local
 // backend and strips the prefix before forwarding (see vite.config.ts), so a
@@ -53,7 +53,7 @@ export interface SimulatorInfo {
 }
 
 export const api = {
-  health: () => json<Record<string, unknown>>('/health'),
+  health: () => json<HealthInfo>('/health'),
   stations: () => json<StationRow[]>('/stations'),
   readings: (id: string, limit = 200) =>
     json<ReadingRow[]>(`/stations/${id}/readings?limit=${limit}`),

@@ -1,12 +1,12 @@
-import { severityColor, type Severity } from '../lib/theme'
+import { severityStyle, type Severity } from '../lib/theme'
 
-export default function SeverityBadge({ severity, className = '' }:
-  { severity: Severity; className?: string }) {
-  const t = severityColor(severity)
+export default function SeverityBadge({ severity, variant = 'soft', className = '' }:
+  { severity: Severity; variant?: 'soft' | 'solid'; className?: string }) {
+  const s = severityStyle(severity)
+  const look = variant === 'solid' ? s.solid : `ring-1 ring-inset ${s.soft}`
   return (
-    <span className={`inline-flex items-center gap-1.5 rounded border border-current/20
-                      px-2 py-0.5 text-[11px] font-medium ${t.bg} ${t.text} ${className}`}>
-      <span className={`h-1.5 w-1.5 rounded-full ${t.dot}`} />
+    <span className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px]
+                      font-semibold ${look} ${className}`}>
       {severity}
     </span>
   )

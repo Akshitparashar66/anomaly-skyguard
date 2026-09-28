@@ -43,6 +43,13 @@ describe('AlertPanel', () => {
     expect(screen.getByText('Drift')).toBeInTheDocument()
   })
 
+  it('keeps an acknowledged alert listed, since it can still be overridden', () => {
+    render(<AlertPanel alerts={[a({ status: 'acknowledged', acknowledged: true })]}
+                       selected={null} onSelect={() => {}} />)
+    expect(screen.getByRole('button', { name: /^acknowledged$/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /override/i })).toBeEnabled()
+  })
+
   it('hides alerts that are no longer open', () => {
     render(<AlertPanel alerts={[a({ status: 'overridden' })]}
                        selected={null} onSelect={() => {}} />)

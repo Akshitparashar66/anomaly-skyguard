@@ -44,6 +44,12 @@ export function liveReducer(state: LiveState, msg: WsMessage): LiveState {
 export function useLive() {
   const [state, dispatch] = useReducer(liveReducer, initialLiveState)
   const [connected, setConnected] = useState(false)
+  // Wall-clock arrival of the last message: how fresh the feed is, as opposed
+  // to state.timestamp, which is the archive hour the replay is on.
+  const [lastMessageAt, setLastMessageAt] = useState<number | null>(null)
+  // Highest alert id already open when this page loaded, so "new since" counts
+  // only what arrived while the operator was watching. Null until known.
+  const [seedMaxId, setSeedMaxId] = useState<number | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
 
   useEffect(() => {
@@ -73,7 +79,10 @@ export function useLive() {
         }, 25_000)
       }
       ws.onmessage = (e) => {
-        try { dispatch(JSON.parse(e.data) as WsMessage) } catch { /* ignore junk */ }
+        try {
+          dispatch(JSON.parse(e.data) as WsMessage)
+          setLastMessageAt(Date.now())
+        } catch { /* ignore junk */ }
       }
       ws.onclose = () => {
         clearInterval(keepalive)
@@ -91,9 +100,15 @@ export function useLive() {
     connect()
     // The WebSocket only pushes alerts raised since this client connected, so a
     // dashboard opened mid-demo would show an empty feed while faults are open.
-    api.alerts({ status: 'open' })
-      .then((alerts) => { if (!closed) dispatch({ type: 'seed', alerts }) })
-      .catch(() => { /* the socket will fill in from the next tick */ })
+    // Acknowledged alerts are still actionable (they can be overridden), so
+    // they are backfilled too.
+    Promise.allSettled([api.alerts({ status: 'open' }), api.alerts({ status: 'acknowledged' })])
+      .then((results) => {
+        if (closed) return
+        const alerts = results.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
+        dispatch({ type: 'seed', alerts })
+        setSeedMaxId(alerts.reduce((m, a) => Math.max(m, a.alert_id), 0))
+      })
 
     return () => {
       closed = true
@@ -104,5 +119,7 @@ export function useLive() {
     }
   }, [])
 
-  return { ...state, connected }
+  return { ...state, connected, lastMessageAt, seedMaxId }
 }
+
+export type Live = ReturnType<typeof useLive>

@@ -37,11 +37,34 @@ export interface StationRow {
   cluster_id: string | null
   health_score: number
   data_quality: number
+  health_trend?: number | null
+  degradation_state?: string | null
+  predicted_maintenance_at?: string | null
   neighbors: string[]
   severity: Severity
+  warming_up?: boolean
   final_score: number
   likely_cause: string
   latest: Partial<Record<Params, number | null>>
+}
+
+/** One channel's part in the fused score, as the backend attributes it. */
+export interface Contribution {
+  channel: 'temporal' | 'spatial' | 'cross_sensor'
+  score: number
+  weight: number
+  contribution: number
+  share: number
+}
+
+export interface HealthInfo {
+  status: string
+  scoring_enabled: boolean
+  source: string
+  ticks: number
+  active_faults: number
+  calibration?: { bootstrapped: boolean; adapted_to_live_data: boolean }
+  live_clients?: number
 }
 
 export interface AlertRow {
@@ -66,7 +89,9 @@ export interface AlertRow {
   status: 'open' | 'acknowledged' | 'overridden' | 'resolved'
   training_signal: string | null
   priority?: number
+  /** Only on REST responses; alerts pushed over the socket omit it. */
   is_sensor_fault?: boolean
+  contributions?: Contribution[]
 }
 
 export interface ReadingRow {
