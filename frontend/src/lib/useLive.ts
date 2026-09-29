@@ -19,6 +19,14 @@ function mergeAlerts(existing: AlertRow[], incoming: AlertRow[]): AlertRow[] {
     .slice(0, MAX_ALERTS)
 }
 
+/** Highest alert id the backfill returned, or null if any part of it failed:
+ *  with no baseline, every alert on screen would count as new since page load. */
+export function seedBaseline(results: PromiseSettledResult<AlertRow[]>[]): number | null {
+  if (results.some((r) => r.status === 'rejected')) return null
+  return results.reduce((m, r) => (r.status === 'fulfilled'
+    ? r.value.reduce((n, a) => Math.max(n, a.alert_id), m) : m), 0)
+}
+
 export function liveReducer(state: LiveState, msg: WsMessage): LiveState {
   switch (msg.type) {
     case 'seed':
@@ -107,7 +115,7 @@ export function useLive() {
         if (closed) return
         const alerts = results.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
         dispatch({ type: 'seed', alerts })
-        setSeedMaxId(alerts.reduce((m, a) => Math.max(m, a.alert_id), 0))
+        setSeedMaxId(seedBaseline(results))
       })
 
     return () => {

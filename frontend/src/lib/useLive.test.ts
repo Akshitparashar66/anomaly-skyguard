@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { liveReducer, initialLiveState } from './useLive'
+import { liveReducer, initialLiveState, seedBaseline } from './useLive'
 import type { AlertRow, StationLive, WsMessage } from './types'
 
 const station = (id: string, sev = 'Normal'): StationLive => ({
@@ -81,5 +81,23 @@ describe('liveReducer', () => {
     }
     expect(s.alerts.length).toBeLessThanOrEqual(200)
     expect(s.alerts[0].alert_id).toBe(260)
+  })
+})
+
+describe('seedBaseline', () => {
+  const ok = (ids: number[]): PromiseSettledResult<AlertRow[]> =>
+    ({ status: 'fulfilled', value: ids.map((i) => alert(i)) })
+
+  it('is the highest id across every backfilled status', () => {
+    expect(seedBaseline([ok([3, 9]), ok([12])])).toBe(12)
+  })
+
+  it('is zero when the backend answered with no alerts', () => {
+    expect(seedBaseline([ok([]), ok([])])).toBe(0)
+  })
+
+  it('is unknown when the backfill was refused, so nothing counts as new', () => {
+    // A CORS rejection used to make this 0, and "8 since 11:23" followed.
+    expect(seedBaseline([ok([3]), { status: 'rejected', reason: new Error('400') }])).toBeNull()
   })
 })
